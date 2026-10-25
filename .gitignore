@@ -1,0 +1,38 @@
+# Secrets
+.env
+.env.*
+*.env
+secrets*
+!config/*.example.toml
+
+# Runtime state
+state/
+logs/
+reports/
+*.sqlite3
+*.sqlite3-*
+*.lock
+token.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+forecast/.venv/
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Model weights / data
+*.safetensors
+data/
+models/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
