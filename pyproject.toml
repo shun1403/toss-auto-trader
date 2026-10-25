@@ -25,6 +25,7 @@ dev = [
     "respx>=0.21",
     "freezegun>=1.5",
     "hypothesis>=6.112",
+    "pytest-timeout>=2.4.0",
 ]
 
 [build-system]
@@ -40,3 +41,4 @@ pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-q"
+timeout = 60
