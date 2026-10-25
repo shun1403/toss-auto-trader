@@ -172,7 +172,15 @@ CREATE TRIGGER {t}_no_delete BEFORE DELETE ON {t} BEGIN SELECT RAISE(ABORT, '{t}
     for t in APPEND_ONLY_TABLES
 )
 
-MIGRATIONS: list[str] = [_MIGRATION_1]
+_MIGRATION_2 = f"""
+CREATE TABLE control_state (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at TEXT NOT NULL DEFAULT {KST_NOW_SQL}
+);
+"""
+
+MIGRATIONS: list[str] = [_MIGRATION_1, _MIGRATION_2]
 
 Side = Literal["BUY", "SELL"]
 
@@ -475,6 +483,17 @@ class Ledger:
         rhs = self.initial_capital() + realized - self.total_costs_krw() + self._classified_capital_krw()
         if cash + cost_basis != rhs:
             raise LedgerError(f"원장 불변식 위반: 현금 {cash} + 보유원가 {cost_basis} ≠ {rhs}")
+
+    def get_state(self, key: str, default: str | None = None) -> str | None:
+        row = self.conn.execute("SELECT value FROM control_state WHERE key=?", (key,)).fetchone()
+        return row[0] if row and row[0] is not None else default
+
+    def set_state(self, key: str, value: str | None) -> None:
+        self.conn.execute(
+            f"INSERT INTO control_state(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET "
+            f"value=excluded.value, updated_at={KST_NOW_SQL}",
+            (key, value),
+        )
 
     def add_alert(self, level: str, code: str, message: str) -> int:
         cur = self.conn.execute("INSERT INTO alerts(level, code, message) VALUES (?,?,?)", (level, code, message))
