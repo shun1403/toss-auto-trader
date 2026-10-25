@@ -27,6 +27,7 @@ APPROVAL_TTL = timedelta(seconds=60)
 MAX_CLOCK_SKEW_SEC = 2.0
 MAX_CONSECUTIVE_API_ERRORS = 3
 ALLOWED_LISTING_STATUS = {None, "LISTED", "NORMAL", "ACTIVE"}
+PATH_CHECK_MAX_PRICE_RATIO = Decimal("0.90")
 
 
 class HaltState(StrEnum):
@@ -80,6 +81,7 @@ class Reject(StrEnum):
     MAX_ORDERS_PER_DAY = "MAX_ORDERS_PER_DAY"
     ORDER_RATE = "ORDER_RATE"
     DOSSIER = "DOSSIER"
+    PATH_CHECK = "PATH_CHECK"
     CHECK_ERROR = "CHECK_ERROR"
 
 
@@ -94,6 +96,7 @@ class OrderRequest:
     limit_price: Any
     order_type: str = "LIMIT"
     intent_id: str = ""
+    path_check: bool = False  # Task 16-1: 체결되지 않을 가격의 1주 매수 → 즉시 취소
 
 
 @dataclass(frozen=True)
@@ -295,6 +298,7 @@ def evaluate(req: OrderRequest, ctx: RiskContext, risk: RiskConfig) -> RiskResul
         _check_drawdown,
         _check_open_orders,
         _check_dossier,
+        _check_path_check,
     ]
     for check in checks:
         try:
@@ -436,7 +440,7 @@ def _check_order_shape(req, ctx, risk, out, is_buy):
         lower, upper = ctx.price_limits
         if not lower <= req.limit_price <= upper:
             out.fail(Reject.PRICE_LIMIT, f"{req.limit_price} ∉ [{lower}, {upper}]")
-    if ctx.price:
+    if ctx.price and not req.path_check:
         deviation = abs(Decimal(req.limit_price - ctx.price)) / Decimal(ctx.price) * 100
         if deviation > risk.limit_price_max_deviation_pct:
             out.fail(Reject.PRICE_DEVIATION, f"{deviation:.2f}%")
@@ -498,7 +502,7 @@ def _check_open_orders(req, ctx, risk, out, is_buy):
 
 # ⑯ 근거 카드 (매수 시)
 def _check_dossier(req, ctx, risk, out, is_buy):
-    if not is_buy:
+    if not is_buy or req.path_check:
         return
     d = ctx.dossier
     if d is None:
@@ -507,6 +511,16 @@ def _check_dossier(req, ctx, risk, out, is_buy):
         out.fail(Reject.DOSSIER, f"근거 카드 판단 {d.decision} {d.symbol}")
     elif d.decided_at.date() != ctx.now.date() or d.decided_at > ctx.now:
         out.fail(Reject.DOSSIER, f"근거 카드 시각 {d.decided_at.isoformat()}")
+
+
+# 경로 점검 전용: 매수 1주, 지정가 ≤ 현재가 × 90% (체결되지 않을 가격). 실거래 모드에서만 의미가 있다.
+def _check_path_check(req, ctx, risk, out, is_buy):
+    if not req.path_check:
+        return
+    if not is_buy or req.qty != 1:
+        out.fail(Reject.PATH_CHECK, "경로 점검은 매수 1주만")
+    if not ctx.price or Decimal(req.limit_price) > Decimal(ctx.price) * PATH_CHECK_MAX_PRICE_RATIO:
+        out.fail(Reject.PATH_CHECK, f"경로 점검 지정가는 현재가의 {PATH_CHECK_MAX_PRICE_RATIO:.0%} 이하여야 함")
 
 
 def _is_int(v: Any) -> bool:

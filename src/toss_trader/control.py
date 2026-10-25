@@ -52,6 +52,8 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("kind", choices=["dividend", "ignore"])
     ck = sub.add_parser("check", help="API 연결과 화이트리스트 후보 점검")
     ck.add_argument("--symbols", default=None)
+    pc = sub.add_parser("path-check", help="실거래 16-1: 체결되지 않을 가격 1주 매수 → 접수 확인 → 즉시 취소")
+    pc.add_argument("--yes", action="store_true", help="확인 질문 생략")
     return p
 
 
@@ -254,6 +256,72 @@ async def _cmd_check(config: Config, symbols_arg: str | None) -> int:
     return 0 if report.ok else 1
 
 
+async def path_check(config: Config, *, now=None, confirm=None, config_dir: Path = Path("config")) -> int:
+    """Task 16-1 경로 점검. approve 모드 + LIVE_TRADING + LIVE_ARMED에서만 동작한다."""
+    from toss_trader.checks import select_account
+    from toss_trader.execution import IntentState
+    from toss_trader.live_broker import LiveOrderAdapter, transmission_allowed
+    from toss_trader.main import TossGateway, TraderApp
+    from toss_trader.market_data import MarketDataCache
+    from toss_trader.money import round_to_tick
+    from toss_trader.reconciliation import ClientAccount
+    from toss_trader.risk import OrderRequest, evaluate
+    from toss_trader.runtime import open_runtime
+
+    now = now or (lambda: datetime.now(KST))
+    confirm = confirm or (lambda text: input(f"{text} 진행할까요? [y/N] ").strip().lower() == "y")
+    ledger = _open(config)
+    mode = effective_mode(config, ledger)
+    paths = config.app.paths
+    if mode is not Mode.APPROVE or not transmission_allowed(config.app.live_trading, paths.live_armed_file, mode):
+        print("경로 점검은 approve 모드 + live_trading=true + state/LIVE_ARMED에서만 실행합니다.", file=sys.stderr)
+        return 2
+    async with open_runtime(config, _secrets(config)) as rt:
+        c = rt.client
+        if c.account_seq is None:
+            c.account_seq = select_account(await c.get_accounts()).account_seq
+        gw = TossGateway(c, MarketDataCache(fetch_prices=c.get_prices, max_age_sec=config.risk.price_max_age_sec,
+                                            now=now))
+        port = LiveOrderAdapter(c, live_trading=config.app.live_trading, armed_file=paths.live_armed_file,
+                                mode=lambda: mode)
+        app = TraderApp(config, ledger, gw, port, ClientAccount(c), mode=lambda: mode, port_kind="live", now=now,
+                        config_dir=config_dir)
+        await app._refresh_commission()
+        symbol = app.symbol
+        quote = await gw.quote(symbol)
+        limits = await gw.price_limits(symbol)
+        if quote.price is None or limits is None:
+            print("현재가 또는 상·하한가를 확인할 수 없습니다.", file=sys.stderr)
+            return 1
+        price = round_to_tick(limits[0], is_etf=True, direction="up")
+        if not confirm(f"[경로 점검] {symbol} 1주 매수 지정가 {price:,}원 (현재가 {quote.price:,}, 하한가 {limits[0]:,})"):
+            print("취소했습니다.")
+            return 1
+        iid = app.executor.create_intent(symbol=symbol, side="BUY", qty=1, limit_price=price, dossier_id=None,
+                                         reason="PATH_CHECK")
+        result = evaluate(OrderRequest(symbol, "BUY", 1, price, "LIMIT", iid, path_check=True),
+                          await app.risk_context(symbol, None), config.risk)
+        if not result.approved or result.order is None:
+            app.executor.set_state(iid, IntentState.REJECTED, risk_result_json=result.to_json())
+            print(f"위험 게이트 거부: {[r.value for r in result.rejects]}", file=sys.stderr)
+            return 1
+        app.executor.set_state(iid, IntentState.USER_APPROVED, approved_by="cli-path-check",
+                               approved_at=now().isoformat())
+        state = await app.executor.submit(result.order)
+        print(f"제출 결과: {state.value}")
+        if state is not IntentState.ACCEPTED:
+            return 1
+        await app.executor.cancel_intent(iid)
+        final = app.executor.intent(iid)["state"]
+        print(f"취소 후 상태: {final}")
+        r = await app.reconcile("path-check")
+        print(f"대사: {'OK' if r else '불일치 — status와 토스 앱 확인'}")
+        ok = final == IntentState.CANCELED and r
+        ledger.log_event("INFO" if ok else "ERROR", "PATH_CHECK_OK" if ok else "PATH_CHECK_FAILED", iid[:8])
+        print("트레이더 서비스가 켜져 있다면 logs\\trader.log에서 personal:order 이벤트 수신도 확인하세요.")
+        return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     from toss_trader.logsetup import configure_logging
 
@@ -282,6 +350,9 @@ def main(argv: list[str] | None = None) -> int:
                 return cmd_classify(config, args.id, args.kind)
             case "check":
                 return asyncio.run(_cmd_check(config, args.symbols))
+            case "path-check":
+                return asyncio.run(path_check(config, confirm=(lambda _t: True) if args.yes else None,
+                                              config_dir=Path(args.config_dir)))
     except MissingSecretsError as e:
         print(f"오류: {e}", file=sys.stderr)
         return 2

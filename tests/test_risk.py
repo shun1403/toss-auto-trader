@@ -320,3 +320,13 @@ async def test_executor_rejects_expired_approval(tmp_path):
     with pytest.raises(ApprovalExpiredError):
         await ex.submit(_approved())
     assert paper.orders == {}
+
+
+def test_path_check_skips_deviation_and_dossier_but_limits_shape():
+    req = buy_req(qty=1, limit_price=18_300, path_check=True)
+    assert evaluate(req, ctx(dossier=None), RISK).approved
+    assert Reject.PATH_CHECK in evaluate(buy_req(qty=2, limit_price=18_300, path_check=True), ctx(), RISK).rejects
+    assert Reject.PATH_CHECK in evaluate(buy_req(qty=1, limit_price=26_000, path_check=True), ctx(), RISK).rejects
+    r = evaluate(buy_req(qty=1, limit_price=18_300, path_check=True), ctx(kill_active=True), RISK)
+    assert Reject.KILL_SWITCH in r.rejects  # 나머지 검사는 그대로
+    assert Reject.PRICE_DEVIATION in evaluate(buy_req(qty=1, limit_price=18_300), ctx(), RISK).rejects
