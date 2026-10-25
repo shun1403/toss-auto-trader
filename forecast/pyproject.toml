@@ -1,0 +1,18 @@
+# Timestral 전용 가상환경 (계획서 6.6, Task 8). 트레이더 의존성과 섞지 않는다.
+#   cd forecast
+#   uv venv --python 3.12 .venv     # PyTorch가 지원하는 Python 버전
+#   uv pip install --index-url https://download.pytorch.org/whl/cpu torch
+#   uv pip install -e .
+# 설치 전에 docs/THIRD_PARTY.md의 가중치 라이선스 확인 절차를 먼저 진행한다.
+[project]
+name = "toss-trader-forecast"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "huggingface_hub>=0.24",
+    "timestral @ git+https://github.com/mistralai/timestral",
+]
+
+[tool.uv]
+package = false
