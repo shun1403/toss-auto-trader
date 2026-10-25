@@ -1,0 +1,20 @@
+# 위험 한도 (계획서 7.2). config/risk.toml로 복사해서 사용한다.
+# 한도는 이 파일 수정 + 재시작으로만 바꾼다. 손실 만회를 위한 한도 상향 금지.
+
+initial_capital_krw = 100000          # 변경 불가 (원장 최초 이벤트와 일치해야 함)
+cash_reserve_krw = 20000
+max_symbols_held = 1
+daily_realized_loss_limit_krw = 2000  # 위반 시 HALT_BUY_TODAY
+max_drawdown_krw = 5000               # 위반 시 HALT_ALL, resume --confirm 대기
+max_open_buy_orders = 1
+max_orders_per_day = 6
+allowed_order_types = ["LIMIT"]       # LIMIT 외 값은 로더가 거부한다
+allowed_security_types = ["ETF"]
+allowed_leverage_factor = ["null", "1.0"]  # "null" = 값 없음
+whitelist = ["496080"]
+price_max_age_sec = 15
+trading_window_start = 09:10:00
+trading_window_end = 15:15:00
+limit_price_max_deviation_pct = "1.0"
+insight_max_age_min = 30
+max_order_attempts_per_minute = 3

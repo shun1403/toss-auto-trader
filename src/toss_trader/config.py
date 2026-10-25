@@ -1,0 +1,353 @@
+"""설정 로더.
+
+- 일반 설정은 `config/*.toml`에서 읽는다. 파일이 없으면 코드 기본값(= 예시 파일 값)을 쓴다.
+- 비밀값은 `secrets.env`(또는 환경변수)에서만 읽고 `SecretStr`로 감싼다.
+- 알 수 없는 키는 거부한다(오타가 조용히 기본값으로 바뀌는 것을 막기 위함).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tomllib
+from collections.abc import Iterable
+from datetime import time
+from decimal import Decimal
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+KST_TZ_NAME = "Asia/Seoul"
+
+
+class Mode(StrEnum):
+    OBSERVE = "observe"
+    PAPER = "paper"
+    APPROVE = "approve"
+    AUTO = "auto"
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+# ---------------------------------------------------------------- risk (7.2)
+
+
+class RiskConfig(_Strict):
+    initial_capital_krw: int = 100_000
+    cash_reserve_krw: int = 20_000
+    max_symbols_held: int = 1
+    daily_realized_loss_limit_krw: int = 2_000
+    max_drawdown_krw: int = 5_000
+    max_open_buy_orders: int = 1
+    max_orders_per_day: int = 6
+    allowed_order_types: list[str] = Field(default_factory=lambda: ["LIMIT"])
+    allowed_security_types: list[str] = Field(default_factory=lambda: ["ETF"])
+    allowed_leverage_factor: list[Decimal | None] = Field(default_factory=lambda: [None, Decimal("1.0")])
+    whitelist: list[str] = Field(default_factory=lambda: ["496080"])
+    price_max_age_sec: int = 15
+    trading_window_start: time = time(9, 10)
+    trading_window_end: time = time(15, 15)
+    limit_price_max_deviation_pct: Decimal = Decimal("1.0")
+    insight_max_age_min: int = 30
+    max_order_attempts_per_minute: int = 3
+
+    @field_validator("allowed_leverage_factor", mode="before")
+    @classmethod
+    def _parse_null(cls, v: Any) -> Any:
+        # TOML에는 null이 없으므로 문자열 "null"을 None으로 받는다.
+        if isinstance(v, list):
+            return [None if (isinstance(x, str) and x.lower() == "null") else x for x in v]
+        return v
+
+    @field_validator("allowed_order_types")
+    @classmethod
+    def _only_limit(cls, v: list[str]) -> list[str]:
+        if set(v) != {"LIMIT"}:
+            raise ValueError("allowed_order_types는 LIMIT만 허용한다 (시장가는 별도 승인 전까지 금지)")
+        return v
+
+    @field_validator("allowed_leverage_factor")
+    @classmethod
+    def _no_leverage(cls, v: list[Decimal | None]) -> list[Decimal | None]:
+        for f in v:
+            if f is not None and f != Decimal("1"):
+                raise ValueError("레버리지/인버스 ETF는 허용하지 않는다")
+        return v
+
+    @model_validator(mode="after")
+    def _sane(self) -> RiskConfig:
+        positive = (
+            "initial_capital_krw",
+            "daily_realized_loss_limit_krw",
+            "max_drawdown_krw",
+            "max_orders_per_day",
+            "price_max_age_sec",
+            "insight_max_age_min",
+        )
+        for name in positive:
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name}는 0보다 커야 한다")
+        if not 0 <= self.cash_reserve_krw < self.initial_capital_krw:
+            raise ValueError("cash_reserve_krw는 0 이상, 초기금 미만이어야 한다")
+        if self.trading_window_start >= self.trading_window_end:
+            raise ValueError("거래 시간창 시작이 종료보다 늦다")
+        if not self.whitelist:
+            raise ValueError("whitelist가 비어 있다")
+        return self
+
+
+# ---------------------------------------------------------------- strategy (6.3)
+
+EvidenceStatus = Literal["active", "shadow"]
+
+
+class TrendRule(_Strict):
+    ma_short: int = 20
+    ma_long: int = 60
+
+
+class KospiRegimeRule(_Strict):
+    status: EvidenceStatus = "active"
+    ma: int = 60
+
+
+class FlowRule(_Strict):
+    status: EvidenceStatus = "active"
+    window_days: int = 5
+    lookback_days: int = 250
+    min_percentile: Decimal = Decimal("10")
+
+
+class OverseasRule(_Strict):
+    status: EvidenceStatus = "active"
+    symbol: str = "SPY"
+    min_return_pct: Decimal = Decimal("-2.0")
+
+
+class FxRule(_Strict):
+    status: EvidenceStatus = "shadow"
+    window_days: int = 5
+    max_rise_pct: Decimal = Decimal("1.5")
+    min_history_days: int = 60
+
+
+class VolatilityRule(_Strict):
+    status: EvidenceStatus = "active"
+    window_days: int = 20
+    lookback_days: int = 250
+    max_percentile: Decimal = Decimal("90")
+
+
+class MarketRules(_Strict):
+    kospi_regime: KospiRegimeRule = KospiRegimeRule()
+    flow: FlowRule = FlowRule()
+    overseas: OverseasRule = OverseasRule()
+    fx: FxRule = FxRule()
+    volatility: VolatilityRule = VolatilityRule()
+    min_pass_ratio: Decimal = Decimal("0.75")
+    min_active_for_ratio: int = 4
+
+
+class ForecastRule(_Strict):
+    status: EvidenceStatus = "shadow"
+    model_size: str = "123M"
+    horizon_days: int = 5
+    min_median_edge_pct: Decimal = Decimal("0.5")
+    min_q10_return_pct: Decimal = Decimal("-3.0")
+
+
+class VetoRules(_Strict):
+    news_block_level: Literal["HIGH"] = "HIGH"
+    events_file_max_age_days: int = 45
+
+
+class ExitRules(_Strict):
+    stop_loss_pct: Decimal = Decimal("3.0")
+    exit_below_ma_short: bool = True
+    forecast_exit_status: EvidenceStatus = "shadow"
+    forecast_exit_consecutive_days: int = 2
+
+
+class Schedule(_Strict):
+    decision_time: time = time(15, 0)
+    approval_deadline: time = time(15, 10)
+    cancel_open_orders_time: time = time(15, 15)
+
+
+class StrategyConfig(_Strict):
+    version: str = "1.0.0"
+    trend: TrendRule = TrendRule()
+    market: MarketRules = MarketRules()
+    forecast: ForecastRule = ForecastRule()
+    veto: VetoRules = VetoRules()
+    exit: ExitRules = ExitRules()
+    schedule: Schedule = Schedule()
+
+
+# ---------------------------------------------------------------- app
+
+
+def _default_secrets_file() -> Path:
+    if sys.platform == "win32":
+        return Path(r"C:\ProgramData\toss-trader\secrets.env")
+    return Path.home() / ".config" / "toss-trader" / "secrets.env"
+
+
+class PathsConfig(_Strict):
+    base_dir: Path = Path(".")
+    secrets_file: Path = Field(default_factory=_default_secrets_file)
+
+    @property
+    def state_dir(self) -> Path:
+        return self.base_dir / "state"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.base_dir / "logs"
+
+    @property
+    def reports_dir(self) -> Path:
+        return self.base_dir / "reports"
+
+    @property
+    def db_path(self) -> Path:
+        return self.state_dir / "trader.sqlite3"
+
+    @property
+    def token_path(self) -> Path:
+        return self.state_dir / "token.json"
+
+    @property
+    def kill_file(self) -> Path:
+        return self.state_dir / "KILL"
+
+    @property
+    def live_armed_file(self) -> Path:
+        return self.state_dir / "LIVE_ARMED"
+
+    @property
+    def lock_file(self) -> Path:
+        return self.state_dir / "trader.lock"
+
+    @property
+    def insights_dir(self) -> Path:
+        return self.state_dir / "insights"
+
+
+class ApiConfig(_Strict):
+    base_url: str = "https://openapi.tossinvest.com"
+    ws_url: str = "wss://openapi-ws.tossinvest.com/ws/v1"
+    timeout_sec: float = 10.0
+
+
+class AppConfig(_Strict):
+    mode: Mode = Mode.OBSERVE
+    live_trading: bool = False
+    log_level: str = "INFO"
+    paths: PathsConfig = PathsConfig()
+    api: ApiConfig = ApiConfig()
+
+
+# ---------------------------------------------------------------- 묶음 로더
+
+
+class Config(_Strict):
+    app: AppConfig = AppConfig()
+    risk: RiskConfig = RiskConfig()
+    strategy: StrategyConfig = StrategyConfig()
+
+
+_SECTIONS: dict[str, type[_Strict]] = {"app": AppConfig, "risk": RiskConfig, "strategy": StrategyConfig}
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    with path.open("rb") as f:
+        return tomllib.load(f)
+
+
+def load_config(config_dir: Path | str = "config", *, use_examples: bool = False) -> Config:
+    """`config_dir/{app,risk,strategy}.toml`을 읽는다.
+
+    `use_examples=True`면 `*.example.toml`을 읽는다(테스트·초기 점검용).
+    """
+    config_dir = Path(config_dir)
+    parts: dict[str, Any] = {}
+    for name, model in _SECTIONS.items():
+        fname = f"{name}.example.toml" if use_examples else f"{name}.toml"
+        path = config_dir / fname
+        parts[name] = model.model_validate(_read_toml(path)) if path.exists() else model()
+    return Config(**parts)
+
+
+# ---------------------------------------------------------------- secrets
+
+
+class MissingSecretsError(RuntimeError):
+    def __init__(self, missing: Iterable[str], source: Path):
+        self.missing = list(missing)
+        self.source = source
+        super().__init__(
+            f"필수 비밀값이 없습니다: {', '.join(self.missing)}. "
+            f"{source} 파일이나 환경변수에 설정하세요 (값은 출력하지 않음)."
+        )
+
+
+class Secrets(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore", case_sensitive=True)
+
+    TOSS_CLIENT_ID: SecretStr | None = None
+    TOSS_CLIENT_SECRET: SecretStr | None = None
+    TOSS_ACCOUNT_SEQ: str | None = None
+    NAVER_CLIENT_ID: SecretStr | None = None
+    NAVER_CLIENT_SECRET: SecretStr | None = None
+    LLM_API_KEY: SecretStr | None = None
+    TELEGRAM_BOT_TOKEN: SecretStr | None = None
+    TELEGRAM_CHAT_ID: SecretStr | None = None
+
+
+TRADER_SECRETS = ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET")
+NEWS_SECRETS = ("NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET", "LLM_API_KEY")
+
+
+def load_secrets(env_file: Path | str | None = None, required: Iterable[str] = TRADER_SECRETS) -> Secrets:
+    """비밀값을 읽고, `required` 중 빠진 것이 있으면 `MissingSecretsError`.
+
+    로드된 비밀값은 로그 마스킹 대상으로 자동 등록된다.
+    """
+    if env_file is None:
+        env_file = os.environ.get("TOSS_TRADER_SECRETS_FILE") or _default_secrets_file()
+    env_file = Path(env_file)
+    secrets = Secrets(_env_file=env_file if env_file.exists() else None, _env_file_encoding="utf-8")
+    missing = [k for k in required if not _has_value(getattr(secrets, k))]
+    if missing:
+        raise MissingSecretsError(missing, env_file)
+
+    from toss_trader.logsetup import register_secret
+
+    for name in Secrets.model_fields:
+        value = getattr(secrets, name)
+        if isinstance(value, SecretStr):
+            register_secret(value.get_secret_value())
+    return secrets
+
+
+def _has_value(v: SecretStr | str | None) -> bool:
+    if v is None:
+        return False
+    raw = v.get_secret_value() if isinstance(v, SecretStr) else v
+    return bool(raw.strip())
+
+
+def mask_account(value: str | int | None) -> str:
+    """계좌번호류는 끝 2자리만 남긴다."""
+    if value is None:
+        return ""
+    s = str(value)
+    if len(s) <= 2:
+        return "*" * len(s)
+    return "*" * (len(s) - 2) + s[-2:]

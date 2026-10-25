@@ -1,0 +1,59 @@
+# 매수 근거 기준값 (계획서 6.3). 값을 바꾸거나 근거를 active로 바꾸면 새 전략 버전이다.
+version = "1.0.0"
+
+[trend]                 # L1 추세 (필수): 현재가 > MA20 그리고 MA20 > MA60
+ma_short = 20
+ma_long = 60
+
+[market]                # L2 시장 흐름: active 항목 통과 비율 >= 3/4
+min_pass_ratio = "0.75"
+min_active_for_ratio = 4  # active 항목이 이보다 적으면 전부 통과해야 함
+
+[market.kospi_regime]   # ① KOSPI 종가(D-1) > MA60
+status = "active"
+ma = 60
+
+[market.flow]           # ② 외국인+기관 5일 합 > 1년 분포 하위 10%
+status = "active"
+window_days = 5
+lookback_days = 250
+min_percentile = "10"
+
+[market.overseas]       # ③ 전일 SPY 등락률 > -2.0%
+status = "active"
+symbol = "SPY"
+min_return_pct = "-2.0"
+
+[market.fx]             # ④ USD/KRW 5일 상승률 < +1.5% (이력 60일 전 shadow)
+status = "shadow"
+window_days = 5
+max_rise_pct = "1.5"
+min_history_days = 60
+
+[market.volatility]     # ⑤ 20일 실현변동성 < 1년 분포 상위 10%
+status = "active"
+window_days = 20
+lookback_days = 250
+max_percentile = "90"
+
+[forecast]              # L3 Timestral
+status = "shadow"
+model_size = "123M"
+horizon_days = 5
+min_median_edge_pct = "0.5"   # 중앙값 기대수익률 > 왕복비용 + 0.5%
+min_q10_return_pct = "-3.0"   # 10% 분위수 > -3%
+
+[veto]
+news_block_level = "HIGH"
+events_file_max_age_days = 45
+
+[exit]                  # 6.10 청산 규칙
+stop_loss_pct = "3.0"
+exit_below_ma_short = true
+forecast_exit_status = "shadow"
+forecast_exit_consecutive_days = 2
+
+[schedule]
+decision_time = 15:00:00
+approval_deadline = 15:10:00
+cancel_open_orders_time = 15:15:00
