@@ -397,7 +397,9 @@ def render_markdown(d: Dossier, risk_line: str | None = None) -> str:
     data_time = d.data_time.strftime("%H:%M:%S") if d.data_time else "-"
     lines = [head, f"전략 v{d.strategy_version} · 데이터 기준 {data_time}", ""]
     for key in ("L1", "L2", "L3", "V1", "V2", "V3"):
-        r = d.layers[key]
+        r = d.layers.get(key)
+        if r is None:
+            continue
         if key == "L2":
             lines.append(_line(r.label, _mark(r), f"{r.value} (active)".strip() if r.value else r.detail))
             for c in r.children:

@@ -476,6 +476,10 @@ class Ledger:
         if cash + cost_basis != rhs:
             raise LedgerError(f"원장 불변식 위반: 현금 {cash} + 보유원가 {cost_basis} ≠ {rhs}")
 
+    def add_alert(self, level: str, code: str, message: str) -> int:
+        cur = self.conn.execute("INSERT INTO alerts(level, code, message) VALUES (?,?,?)", (level, code, message))
+        return int(cur.lastrowid)
+
     def log_event(self, level: str, code: str, message: str = "") -> None:
         self.conn.execute("INSERT INTO system_events(level, code, message) VALUES (?,?,?)", (level, code, message))
 

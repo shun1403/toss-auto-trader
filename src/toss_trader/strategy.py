@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 
+from toss_trader.config import Mode
 from toss_trader.evidence import Decision, Dossier
 from toss_trader.money import round_to_tick
 
@@ -52,3 +53,21 @@ class StopLossMonitor:
         self._fired.add(key)
         return Signal(symbol, "SELL", qty, round_to_tick(best_bid, is_etf=True, direction="down"), None,
                       "STOP_LOSS_INTRADAY")
+
+
+class ForceSignalNotAllowed(RuntimeError):
+    pass
+
+
+def force_signal(
+    mode: Mode, *, symbol: str, name: str, action: str, qty: int, limit_price: int, now: datetime, version: str
+) -> Dossier:
+    """`--force-signal BUY|SELL`: 근거 체계를 건너뛰고 주문 경로만 점검한다. 페이퍼 모드 전용.
+
+    위험 게이트는 그대로 거친다. 근거 카드에는 FORCE_SIGNAL로 기록된다.
+    """
+    if mode is not Mode.PAPER:
+        raise ForceSignalNotAllowed(f"--force-signal은 페이퍼 모드에서만 허용된다 (현재 {mode.value})")
+    if action not in ("BUY", "SELL"):
+        raise ValueError(action)
+    return Dossier(now, version, symbol, name, Decision(action), qty, limit_price, {}, ["FORCE_SIGNAL"], now)

@@ -284,38 +284,39 @@ def test_approved_order_expires_after_60_seconds():
         order.ensure_valid(NOW + timedelta(seconds=61))
 
 
-class _RecordingBroker:
-    def __init__(self):
-        self.sent = []
+def _executor(tmp_path, now):
+    from toss_trader.ledger import Ledger
+    from toss_trader.paper_broker import PaperBroker
 
-    async def place(self, order):
-        self.sent.append(order)
-        return "accepted"
+    ledger = Ledger.open(tmp_path / "x.sqlite3")
+    ledger.ensure_initial(100_000)
+    paper = PaperBroker(now=lambda: now)
+    return Executor(ledger, paper, now=lambda: now), paper
 
 
-async def test_executor_rejects_forged_instance():
+async def test_executor_rejects_forged_instance(tmp_path):
     forged = object.__new__(ApprovedOrder)  # __init__을 우회한 위조 객체
     with pytest.raises(PermissionError):
         forged.ensure_valid(NOW)
-    ex = Executor(_RecordingBroker(), now=lambda: NOW)
+    ex, _ = _executor(tmp_path, NOW)
     with pytest.raises(PermissionError):
         await ex.submit(forged)
 
 
-async def test_executor_accepts_only_approved_orders():
-    broker = _RecordingBroker()
-    ex = Executor(broker, now=lambda: NOW + timedelta(seconds=1))
+async def test_executor_accepts_only_approved_orders(tmp_path):
+    ex, paper = _executor(tmp_path, NOW + timedelta(seconds=1))
     with pytest.raises(TypeError):
         await ex.submit(buy_req())  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         await ex.submit({"symbol": "496080"})  # type: ignore[arg-type]
-    assert await ex.submit(_approved()) == "accepted"
-    assert len(broker.sent) == 1
+    iid = ex.create_intent(symbol="496080", side="BUY", qty=2, limit_price=26_105, dossier_id=None)
+    order = evaluate(buy_req(intent_id=iid), ctx(), RISK).order
+    await ex.submit(order)
+    assert len(paper.orders) == 1
 
 
-async def test_executor_rejects_expired_approval():
-    broker = _RecordingBroker()
-    ex = Executor(broker, now=lambda: NOW + timedelta(seconds=61))
+async def test_executor_rejects_expired_approval(tmp_path):
+    ex, paper = _executor(tmp_path, NOW + timedelta(seconds=61))
     with pytest.raises(ApprovalExpiredError):
         await ex.submit(_approved())
-    assert broker.sent == []
+    assert paper.orders == {}
