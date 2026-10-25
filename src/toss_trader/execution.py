@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo
 
 from toss_trader.broker import ApiError, UnknownOutcomeError
 from toss_trader.ledger import Ledger, LedgerError
+from toss_trader.live_broker import LiveTradingDisabled
 from toss_trader.logsetup import get_logger
 from toss_trader.models import Order, OrderAck, OrderStatus
 from toss_trader.risk import ApprovedOrder, HaltState, is_genuine
@@ -205,6 +206,11 @@ class Executor:
             return await self.resolve_unknown(order.intent_id)
         except ApiError as e:
             return await self._on_submit_error(order.intent_id, e)
+        except LiveTradingDisabled as e:  # 전송 전에 거부됨 → 주문 없음이 확실
+            self.set_state(order.intent_id, IntentState.NOT_SUBMITTED,
+                           risk_result_json=json.dumps({"live_disabled": str(e)}, ensure_ascii=False))
+            self._alert("WARN", "LIVE_TRADING_DISABLED", str(e))
+            return IntentState.NOT_SUBMITTED
         await self._link(order.intent_id, ack.order_id)
         return IntentState(self.intent(order.intent_id)["state"])  # type: ignore[index]
 

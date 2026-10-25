@@ -1,0 +1,547 @@
+"""트레이더 서비스 (계획서 5.1·13절). NSSM으로 Windows 서비스 등록해 상시 실행한다.
+
+    uv run python -m toss_trader.main [--mode observe|paper|approve|auto]
+
+- 시작: `state/trader.lock` 파일 락(못 잡으면 종료) → 원장 초기화 → REST 재동기화 → 대사.
+- 매 초 `tick()`: 하트비트, 긴급정지 요청 처리, 승인 처리, 시각별 작업(14:55 대사, 15:00 판단,
+  15:10 승인 마감, 15:15 미체결 매수 취소, 15:20 대사), 1분마다 자동 중지 조건 점검.
+- 실시간 체결(`on_trade`): 시세 캐시, 장중 손절 감시, (페이퍼) 페이퍼 브로커 체결 시뮬레이션.
+- 분석 작업(news·market·forecast) 결과는 읽기만 한다. 없거나 오래되면 해당 근거 "실패" → 매수 안 함.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Protocol
+from zoneinfo import ZoneInfo
+
+from toss_trader.approval import ApprovalQueue
+from toss_trader.config import Config, Mode
+from toss_trader.evidence import Decision, Dossier, EvidenceInputs, decide, save_dossier
+from toss_trader.execution import Executor, IntentState, OPEN_STATES, OrderPort
+from toss_trader.insights.events import EventCheck, EventsFileError, check_events, load_events
+from toss_trader.insights.reader import read_insight
+from toss_trader.kill_switch import HealthInputs, KillSwitch, evaluate_auto_halts
+from toss_trader.ledger import Ledger
+from toss_trader.logsetup import get_logger
+from toss_trader.market_data import Quote
+from toss_trader.notifier import Notifier
+from toss_trader.reconciliation import AccountPort, Reconciler
+from toss_trader.risk import DossierRef, HaltState, OrderRequest, RiskContext, SecurityState, SystemHealth, evaluate
+from toss_trader.strategy import Signal, StopLossMonitor, make_signal
+
+log = get_logger(__name__)
+KST = ZoneInfo("Asia/Seoul")
+
+
+class Gateway(Protocol):
+    """트레이더가 쓰는 시장·종목 정보. 실제는 `TossGateway`, 테스트는 가짜."""
+
+    async def quote(self, symbol: str) -> Quote: ...
+    async def top_of_book(self, symbol: str) -> tuple[int | None, int | None]: ...
+    async def price_limits(self, symbol: str) -> tuple[int, int] | None: ...
+    async def security(self, symbol: str) -> tuple[SecurityState | None, list[str] | None, str]: ...
+    async def commission_rate(self) -> Decimal | None: ...
+    async def market_open(self, day: date) -> bool | None: ...
+    def health(self) -> tuple[int, float | None, bool]: ...  # 연속 API 오류, 시계 오차, 403 여부
+
+
+@dataclass
+class _Job:
+    at: time
+    name: str
+    fn: Callable[[], Any]
+
+
+class TraderApp:
+    def __init__(
+        self,
+        config: Config,
+        ledger: Ledger,
+        gateway: Gateway,
+        port: OrderPort,
+        account: AccountPort,
+        *,
+        mode: Callable[[], Mode],
+        port_kind: str = "paper",
+        now: Callable[[], datetime] = lambda: datetime.now(KST),
+        config_dir: Path = Path("config"),
+    ):
+        self.cfg = config
+        self.ledger = ledger
+        self.gw = gateway
+        self.mode = mode
+        self.port_kind = port_kind
+        self.now = now
+        self.paths = config.app.paths
+        self.config_dir = config_dir
+        self.symbol = config.risk.whitelist[0]
+        self.name = self.symbol
+        self.notifier = Notifier(ledger)
+        self.kill = KillSwitch(ledger, self.paths.kill_file)
+        self.executor = Executor(ledger, port, now=now, on_halt=self._on_halt)
+        self.approvals = ApprovalQueue(self.executor, self._reevaluate,
+                                       deadline=config.strategy.schedule.approval_deadline, now=now)
+        self.commission = Decimal("0.00015")
+        self.reconciler = Reconciler(ledger, account, self.executor, commission_rate=self.commission, now=now,
+                                     on_halt=self._on_halt)
+        self.stop_monitor = StopLossMonitor(
+            stop_loss_pct=config.strategy.exit.stop_loss_pct,
+            window=(config.risk.trading_window_start, config.risk.trading_window_end),
+        )
+        self.last_recon_ok = True
+        sched = config.strategy.schedule
+        self.jobs = [
+            _Job(time(8, 0), "morning_reconcile", lambda: self.reconcile("0800")),
+            _Job(time(14, 55), "pre_decision_reconcile", lambda: self.reconcile("1455")),
+            _Job(sched.decision_time, "decision", self.run_decision),
+            _Job(sched.approval_deadline, "approval_deadline", self._expire_approvals),
+            _Job(sched.cancel_open_orders_time, "cancel_open_buys", self._cancel_open_buys),
+            _Job(time(15, 20), "post_close_reconcile", lambda: self.reconcile("1520")),
+        ]
+        self._done: set[tuple[date, str]] = set()
+        self._last_minute: datetime | None = None
+
+    # ------------------------------------------------------------ 시작·주기
+
+    async def startup(self) -> None:
+        self.ledger.ensure_initial(self.cfg.risk.initial_capital_krw)
+        self.ledger.log_event("INFO", "TRADER_START", f"mode={self.mode().value}")
+        self.notifier.info("TRADER_START", f"트레이더 시작 (모드 {self.mode().value})")
+        await self._refresh_commission()
+        try:
+            await self.executor.sync()
+        except Exception as e:
+            self.notifier.error("STARTUP_SYNC_FAILED", f"{type(e).__name__}: {e}")
+        await self.reconcile("startup")
+        now = self.now()
+        for j in self.jobs:  # 이미 지난 오늘 작업은 다시 돌리지 않는다(재시작 시 15:00 판단 중복 방지)
+            if now.timetz().replace(tzinfo=None) > j.at and j.name != "cancel_open_buys":
+                self._done.add((now.date(), j.name))
+
+    async def tick(self) -> None:
+        now = self.now()
+        self.ledger.set_state("heartbeat", now.isoformat())
+        await self._handle_cancel_request()
+        await self.approvals.process_granted()
+        for j in self.jobs:
+            key = (now.date(), j.name)
+            if key not in self._done and now.timetz().replace(tzinfo=None) >= j.at:
+                self._done.add(key)
+                try:
+                    r = j.fn()
+                    if asyncio.iscoroutine(r):
+                        await r
+                except Exception as e:
+                    log.exception("job_failed", job=j.name)
+                    self.notifier.error(f"JOB_FAILED_{j.name.upper()}", f"{type(e).__name__}: {e}")
+        if self._last_minute is None or now - self._last_minute >= timedelta(minutes=1):
+            self._last_minute = now
+            await self._auto_halts()
+
+    async def on_trade(self, symbol: str, price: int, at: datetime) -> None:
+        pos = self.ledger.position(symbol)
+        if pos.qty <= 0:
+            return
+        _, bid = await self.gw.top_of_book(symbol)
+        sig = self.stop_monitor.on_price(symbol, price, at, qty=pos.qty,
+                                         avg_cost=Decimal(pos.cost_basis_krw) / pos.qty, best_bid=bid)
+        if sig:
+            self.notifier.warn("STOP_LOSS_TRIGGERED", f"{symbol} {price:,} ≤ 손절선")
+            await self.handle_signal(sig, dossier=None)
+
+    # ------------------------------------------------------------ 15:00 판단
+
+    async def run_decision(self) -> Dossier | None:
+        now = self.now()
+        if await self.gw.market_open(now.date()) is False:
+            self.ledger.log_event("INFO", "MARKET_CLOSED", now.date().isoformat())
+            return None
+        await self._refresh_commission()
+        inp = await self._evidence_inputs(now)
+        dossier = decide(inp, self.cfg.strategy)
+        did = save_dossier(self.ledger, dossier, self.paths.reports_dir)
+        self.notifier.info("DECISION", f"{dossier.decision.value} {dossier.reason_codes or ''}".strip())
+        sig = make_signal(dossier, did)
+        if sig:
+            await self.handle_signal(sig, dossier=DossierRef(did, dossier.symbol, dossier.decision.value,
+                                                             dossier.decided_at))
+        return dossier
+
+    async def _evidence_inputs(self, now: datetime) -> EvidenceInputs:
+        fresh = self.cfg.strategy.freshness
+        quote = await self.gw.quote(self.symbol)
+        ask, bid = await self.gw.top_of_book(self.symbol)
+        sec, warnings, name = await self.gw.security(self.symbol)
+        self.name = name or self.symbol
+        pos = self.ledger.position(self.symbol)
+        budget = await self._buy_budget()
+        return EvidenceInputs(
+            now=now, symbol=self.symbol, name=self.name, quote=quote, best_ask=ask, best_bid=bid,
+            market=read_insight(self.paths.insights_dir, "market", now.date(), now=now,
+                                max_age_min=fresh.market_max_age_min),
+            news=read_insight(self.paths.insights_dir, "news", now.date(), now=now,
+                              max_age_min=fresh.news_max_age_min),
+            forecast=read_insight(self.paths.insights_dir, "forecast", now.date(), now=now,
+                                  max_age_min=self.cfg.risk.insight_max_age_min),
+            events=self._events(now.date()),
+            warnings=warnings,
+            trading_suspended=sec.trading_suspended if sec else None,
+            liquidation_trading=sec.liquidation_trading if sec else None,
+            position_qty=pos.qty,
+            avg_cost=Decimal(pos.cost_basis_krw) / pos.qty if pos.qty else None,
+            buy_budget=budget,
+            commission_rate=self.commission,
+            recent_forecast_q90=self._recent_q90(),
+        )
+
+    def _events(self, day: date) -> EventCheck:
+        try:
+            cal = load_events(self.config_dir / "events.toml")
+        except EventsFileError as e:
+            return EventCheck(None, [str(e)])
+        return check_events(cal, day, max_age_days=self.cfg.strategy.veto.events_file_max_age_days)
+
+    def _recent_q90(self) -> list[float]:
+        import math
+
+        out = []
+        for (qj,) in self.ledger.conn.execute(
+            "SELECT quantiles_json FROM forecasts WHERE status='OK' ORDER BY id DESC LIMIT 5"
+        ).fetchall()[::-1]:
+            qs = json.loads(qj or "null")
+            if qs and len(qs) == 21:
+                out.append(math.expm1(qs[18]))  # 0.9 분위수 (QUANTILES[18])
+        return out
+
+    async def _buy_budget(self) -> int | None:
+        try:
+            cash = await self.reconciler.account.cash_buying_power()
+        except Exception:
+            return None
+        return self.ledger.buy_budget(cash, self.cfg.risk.cash_reserve_krw,
+                                      self.executor.open_buy_reservation_krw(self.commission))
+
+    # ------------------------------------------------------------ Signal → 위험 게이트 → 승인/제출
+
+    async def handle_signal(self, sig: Signal, dossier: DossierRef | None) -> IntentState | None:
+        mode = self.mode()
+        if mode is Mode.OBSERVE:
+            self.ledger.log_event("INFO", "OBSERVE_SIGNAL", f"{sig.action} {sig.qty}@{sig.limit_price}")
+            return None
+        if (mode is Mode.PAPER) != (self.port_kind == "paper"):
+            self.notifier.error("MODE_PORT_MISMATCH",
+                                f"모드 {mode.value}와 주문 경로 {self.port_kind}가 다르다 — 트레이더를 재시작하세요")
+            return None
+        iid = self.executor.create_intent(symbol=sig.symbol, side=sig.action, qty=sig.qty,
+                                          limit_price=sig.limit_price, dossier_id=sig.dossier_id, reason=sig.reason)
+        result = evaluate(OrderRequest(sig.symbol, sig.action, sig.qty, sig.limit_price, "LIMIT", iid),
+                          await self.risk_context(sig.symbol, dossier), self.cfg.risk)
+        if not result.approved or result.order is None:
+            self.executor.set_state(iid, IntentState.REJECTED, risk_result_json=result.to_json())
+            self.notifier.warn("RISK_REJECTED", f"{sig.action} {sig.symbol}: {[r.value for r in result.rejects]}")
+            return IntentState.REJECTED
+        self.executor.set_state(iid, IntentState.RISK_APPROVED, risk_result_json=result.to_json())
+        if mode is Mode.APPROVE:
+            self.approvals.request(result.order, result.to_json())
+            return IntentState.AWAITING_USER
+        return await self.executor.submit(result.order)
+
+    async def _reevaluate(self, row: dict[str, Any]):
+        dossier = None
+        if row["side"] == "BUY":
+            d = self.ledger.conn.execute(
+                "SELECT e.id, e.symbol, e.decision, e.decided_at FROM signals s JOIN evidence_dossiers e "
+                "ON e.id = s.dossier_id WHERE s.id=?", (row["signal_id"],)).fetchone()
+            if d:
+                dossier = DossierRef(d[0], d[1], d[2], datetime.fromisoformat(d[3]))
+        return evaluate(OrderRequest(row["symbol"], row["side"], row["qty"], row["limit_price"], "LIMIT",
+                                     row["intent_id"]), await self.risk_context(row["symbol"], dossier), self.cfg.risk)
+
+    async def risk_context(self, symbol: str, dossier: DossierRef | None) -> RiskContext:
+        now = self.now()
+        today = now.date()
+        quote = await self.gw.quote(symbol)
+        sec, warnings, _ = await self.gw.security(symbol)
+        pos = self.ledger.position(symbol)
+        try:
+            broker_cash: int | None = await self.reconciler.account.cash_buying_power()
+            sellable: int | None = (await self.reconciler.account.holdings()).get(symbol, 0)
+        except Exception:
+            broker_cash = sellable = None
+        reservation = self.executor.open_buy_reservation_krw(self.commission)
+        budget = (self.ledger.buy_budget(broker_cash, self.cfg.risk.cash_reserve_krw, reservation)
+                  if broker_cash is not None else None)
+        equity, peak = self._update_equity(quote.price, today)
+        errors, skew, forbidden = self.gw.health()
+        open_rows = self.executor.intents_in(OPEN_STATES | {IntentState.AWAITING_USER, IntentState.USER_APPROVED})
+        return RiskContext(
+            mode=self.mode(), live_trading=self.cfg.app.live_trading, kill_active=self.kill.kill_active(),
+            halt_state=self.kill.halt_state(today), now=now, market_open_today=await self.gw.market_open(today),
+            price=quote.price if not quote.stale else None, price_at=quote.at, security=sec, warnings=warnings,
+            price_limits=await self.gw.price_limits(symbol), commission_rate=self.commission,
+            strategy_cash=self.ledger.strategy_cash(), broker_cash_buying_power=broker_cash, buy_budget=budget,
+            position_qty=pos.qty, sellable_qty=sellable,
+            held_symbols=[p.symbol for p in self.ledger.positions()],
+            realized_pnl_today=self.ledger.realized_pnl_net_on(today), equity=equity, peak_equity=peak,
+            open_orders=[(r["symbol"], r["side"]) for r in open_rows
+                         if r["state"] not in (IntentState.AWAITING_USER, IntentState.USER_APPROVED)],
+            orders_today=self._count_submitted(since=datetime.combine(today, time(0), KST)),
+            order_attempts_last_minute=self._count_submitted(since=now - timedelta(minutes=1)),
+            system=SystemHealth(
+                reconciliation_ok=self.last_recon_ok, unknown_orders=self.executor.unknown_count(),
+                consecutive_api_errors=errors, forbidden=forbidden,
+                ip_changed=self.ledger.get_state("ip_changed") == "1", clock_skew_sec=skew,
+            ),
+            dossier=dossier,
+        )
+
+    def _count_submitted(self, since: datetime) -> int:
+        return self.ledger.conn.execute(
+            "SELECT COUNT(*) FROM order_intents WHERE submitted_at >= ?", (since.isoformat(),)).fetchone()[0]
+
+    def _update_equity(self, price: int | None, today: date) -> tuple[int | None, int | None]:
+        """평가 기준 자산(전략현금 + 보유×현재가)과 최고점을 daily_risk에 갱신한다."""
+        if price is None:
+            return None, None
+        equity = self.ledger.strategy_cash() + sum(p.qty * price for p in self.ledger.positions())
+        prev = self.ledger.conn.execute("SELECT MAX(peak_equity) FROM daily_risk").fetchone()[0]
+        peak = max(prev or self.ledger.initial_capital(), equity)
+        self.ledger.conn.execute(
+            "INSERT INTO daily_risk(date, realized_pnl, peak_equity, equity, halt_state) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(date) DO UPDATE SET realized_pnl=excluded.realized_pnl, peak_equity=excluded.peak_equity, "
+            "equity=excluded.equity, halt_state=excluded.halt_state, updated_at=excluded.updated_at",
+            (today.isoformat(), self.ledger.realized_pnl_net_on(today), peak, equity, self.kill.halt_state(today).value),
+        )
+        return equity, peak
+
+    # ------------------------------------------------------------ 주기 작업
+
+    async def reconcile(self, trigger: str) -> bool:
+        r = await self.reconciler.run(trigger)
+        self.last_recon_ok = r.ok or r.deferred
+        if r.ok:
+            self.notifier.recovered("RECONCILIATION")
+        return r.ok
+
+    def _expire_approvals(self) -> None:
+        for iid in self.approvals.expire_overdue():
+            self.notifier.warn("APPROVAL_EXPIRED", f"intent={iid[:8]} 승인 마감 경과로 자동 거절")
+
+    async def _cancel_open_buys(self) -> None:
+        n = await self.executor.cancel_open("BUY")
+        if n:
+            self.notifier.info("EOD_CANCEL", f"미체결 매수 {n}건 취소")
+
+    async def _handle_cancel_request(self) -> None:
+        req = self.ledger.get_state("cancel_all_requested")
+        if not req:
+            return
+        self.ledger.set_state("cancel_all_requested", None)
+        n = await self.executor.cancel_open(side=None)
+        self.notifier.warn("STOP_CANCEL_ALL", f"긴급정지 요청 처리: 미체결 {n}건 취소")
+
+    async def _auto_halts(self) -> None:
+        today = self.now().date()
+        quote = await self.gw.quote(self.symbol)
+        equity, peak = self._update_equity(quote.price if not quote.stale else None, today)
+        errors, skew, forbidden = self.gw.health()
+        unknown = self.executor.intents_in({IntentState.UNKNOWN})
+        oldest = None
+        if unknown:
+            oldest = max((self.now() - datetime.fromisoformat(r["submitted_at"])).total_seconds() for r in unknown)
+        in_window = self.cfg.risk.trading_window_start <= self.now().timetz().replace(tzinfo=None) <= \
+            self.cfg.risk.trading_window_end
+        h = HealthInputs(
+            realized_pnl_today=self.ledger.realized_pnl_net_on(today), equity=equity, peak_equity=peak,
+            consecutive_api_errors=errors, price_delayed=in_window and quote.stale and bool(self.ledger.positions()),
+            clock_skew_sec=skew, reconciliation_ok=self.last_recon_ok, oldest_unknown_age_sec=oldest,
+            order_attempts_last_minute=self._count_submitted(self.now() - timedelta(minutes=1)),
+            ip_changed=self.ledger.get_state("ip_changed") == "1", forbidden=forbidden,
+        )
+        for state, reason in evaluate_auto_halts(h, self.cfg.risk):
+            self.kill.escalate(state, reason, today)
+
+    async def _on_halt(self, state: HaltState, reason: str) -> None:
+        self.kill.escalate(state, reason, self.now().date())
+
+    async def _refresh_commission(self) -> None:
+        rate = await self.gw.commission_rate()
+        if rate is not None:
+            self.commission = rate
+            self.reconciler.rate = rate
+
+
+# ---------------------------------------------------------------- 실제 연결
+
+
+class TossGateway:
+    def __init__(self, client: Any, cache: Any, symbol_names: dict[str, str] | None = None):
+        self.c = client
+        self.cache = cache
+        self._calendar: dict[date, bool] = {}
+        self._forbidden = False
+
+    def mark_forbidden(self, _reason: str) -> None:
+        self._forbidden = True
+
+    async def quote(self, symbol: str) -> Quote:
+        return await self.cache.get_quote(symbol)
+
+    async def top_of_book(self, symbol: str) -> tuple[int | None, int | None]:
+        try:
+            ob = await self.c.get_orderbook(symbol)
+            return ob.best_ask, ob.best_bid
+        except Exception:
+            book = self.cache.orderbook(symbol)
+            return (book.best_ask, book.best_bid) if book else (None, None)
+
+    async def price_limits(self, symbol: str) -> tuple[int, int] | None:
+        try:
+            pl = await self.c.get_price_limits(symbol)
+            return pl.lower_limit, pl.upper_limit
+        except Exception:
+            return None
+
+    async def security(self, symbol: str) -> tuple[SecurityState | None, list[str] | None, str]:
+        try:
+            info = await self.c.get_stock(symbol)
+            warns = [w.message or w.type or "?" for w in await self.c.get_warnings(symbol)]
+        except Exception:
+            return None, None, symbol
+        return (SecurityState(info.security_type, info.leverage_factor, info.trading_suspended,
+                              info.liquidation_trading, info.listing_status), warns, info.name or symbol)
+
+    async def commission_rate(self) -> Decimal | None:
+        try:
+            return (await self.c.get_commissions()).commission_rate
+        except Exception:
+            return None
+
+    async def market_open(self, day: date) -> bool | None:
+        if day not in self._calendar:
+            try:
+                for d in await self.c.get_market_calendar("KR"):
+                    self._calendar[d.date] = d.is_open
+            except Exception:
+                return None
+        return self._calendar.get(day)
+
+    def health(self) -> tuple[int, float | None, bool]:
+        return self.c.consecutive_errors, self.c.clock_skew_sec, self._forbidden
+
+
+async def run_service(config: Config, config_dir: Path, mode_arg: str | None) -> int:  # pragma: no cover - 운영 진입점
+    from filelock import FileLock, Timeout
+
+    from toss_trader.config import load_secrets
+    from toss_trader.control import CLI_MODES
+    from toss_trader.live_broker import LiveOrderAdapter
+    from toss_trader.market_data import MarketDataCache, dispatch_forever, parse_ws_message
+    from toss_trader.models import Order
+    from toss_trader.paper_broker import PaperBroker
+    from toss_trader.reconciliation import ClientAccount, PaperAccount
+    from toss_trader.runtime import open_runtime
+    from toss_trader.ws_client import WsClient, build_subscriptions
+
+    paths = config.app.paths
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(str(paths.lock_file))
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        print("다른 트레이더가 실행 중이다(state/trader.lock).", file=sys.stderr)
+        return 3
+    ledger = Ledger.open(paths.db_path)
+
+    if mode_arg == Mode.AUTO.value and config.app.mode is not Mode.AUTO:
+        print("auto 모드는 config/app.toml로만 켤 수 있다.", file=sys.stderr)
+        return 2
+
+    def mode() -> Mode:
+        override = ledger.get_state("mode")  # CLI `mode` 명령이 최우선
+        if override in CLI_MODES:
+            return Mode(override)
+        return Mode(mode_arg) if mode_arg else config.app.mode
+
+    secrets = load_secrets(env_file=paths.secrets_file)
+    gw_holder: dict[str, TossGateway] = {}
+    async with open_runtime(config, secrets, on_forbidden=lambda r: gw_holder["gw"].mark_forbidden(r)) as rt:
+        client = rt.client
+        if client.account_seq is None:
+            from toss_trader.checks import select_account
+
+            client.account_seq = select_account(await client.get_accounts()).account_seq
+        cache = MarketDataCache(fetch_prices=client.get_prices, max_age_sec=config.risk.price_max_age_sec)
+        gw = gw_holder["gw"] = TossGateway(client, cache)
+        paper = None
+        if mode() in (Mode.PAPER, Mode.OBSERVE):
+            paper = PaperBroker(commission_rate=(await gw.commission_rate()) or Decimal("0.00015"),
+                                initial_cash=config.risk.initial_capital_krw)
+            port: Any = paper
+            account: Any = PaperAccount(paper)
+        else:
+            port = LiveOrderAdapter(client, live_trading=config.app.live_trading, armed_file=paths.live_armed_file,
+                                    mode=mode)
+            account = ClientAccount(client)
+        app = TraderApp(config, ledger, gw, port, account, mode=mode, config_dir=config_dir,
+                        port_kind="paper" if paper is not None else "live")
+        if paper is not None:
+            paper.listeners.append(lambda o: asyncio.get_running_loop().create_task(app.executor.on_order_update(o)))
+        await app.startup()
+
+        ws = WsClient(config.app.api.ws_url, token_provider=rt.client._tokens.get_token,
+                      subscriptions=build_subscriptions(config.risk.whitelist, client.account_seq),
+                      on_reconnect=app.executor.sync, on_forbidden=gw.mark_forbidden)
+
+        async def on_order(payload: dict[str, Any]) -> None:
+            if paper is None:
+                await app.executor.on_order_update(Order.model_validate(payload))
+
+        async def trade_tap() -> None:
+            while True:
+                msg = await tap.get()
+                ev = parse_ws_message(msg)
+                if ev.kind == "trade" and ev.symbol and ev.price is not None:
+                    if paper is not None:
+                        paper.on_trade(ev.symbol, ev.price, int((msg.get("data") or {}).get("volume") or 1))
+                    await app.on_trade(ev.symbol, ev.price, ev.at or datetime.now(KST))
+                await main_q.put(msg)
+
+        tap, main_q = ws.queue, asyncio.Queue()
+        tasks = [asyncio.create_task(ws.run()), asyncio.create_task(trade_tap()),
+                 asyncio.create_task(dispatch_forever(main_q, cache, on_order))]
+        try:
+            while True:
+                await app.tick()
+                await asyncio.sleep(1)
+        finally:
+            await ws.stop()
+            for t in tasks:
+                t.cancel()
+            lock.release()
+
+
+def main(argv: list[str] | None = None) -> int:  # pragma: no cover
+    from toss_trader.config import load_config
+    from toss_trader.logsetup import configure_logging
+
+    p = argparse.ArgumentParser(prog="toss-trader-service")
+    p.add_argument("--config-dir", default="config")
+    p.add_argument("--mode", choices=[m.value for m in Mode], default=None)
+    args = p.parse_args(argv)
+    config = load_config(args.config_dir)
+    configure_logging(log_file=config.app.paths.logs_dir / "trader.log", level=config.app.log_level)
+    return asyncio.run(run_service(config, Path(args.config_dir), args.mode))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

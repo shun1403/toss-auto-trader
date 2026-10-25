@@ -1,0 +1,331 @@
+"""하루치 통합 리플레이 (Task 15-2). 실제 TraderApp + 페이퍼 브로커 + 가짜 시장 정보."""
+
+import json
+import sys
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from test_evidence import forecast_data, market_data, news_data  # noqa: E402
+
+from toss_trader.config import AppConfig, Config, Mode, PathsConfig  # noqa: E402
+from toss_trader.execution import IntentState  # noqa: E402
+from toss_trader.insights.reader import write_insight  # noqa: E402
+from toss_trader.ledger import Ledger  # noqa: E402
+from toss_trader.main import TraderApp  # noqa: E402
+from toss_trader.market_data import Quote  # noqa: E402
+from toss_trader.paper_broker import PaperBroker  # noqa: E402
+from toss_trader.reconciliation import PaperAccount  # noqa: E402
+from toss_trader.risk import SecurityState  # noqa: E402
+
+KST = ZoneInfo("Asia/Seoul")
+DAY1 = date(2026, 11, 3)
+
+
+class Clock:
+    def __init__(self):
+        self.t = datetime(2026, 11, 3, 14, 50, tzinfo=KST)
+
+    def __call__(self):
+        return self.t
+
+    def at(self, h, m, s=0, day=None):
+        d = day or self.t.date()
+        self.t = datetime(d.year, d.month, d.day, h, m, s, tzinfo=KST)
+
+
+class FakeGateway:
+    def __init__(self, clock):
+        self.clock = clock
+        self.price = 26_105
+        self.ask, self.bid = 26_105, 26_100
+        self.open_days = {DAY1: True, DAY1 + timedelta(days=1): True}
+        self.warnings: list[str] = []
+        self.errors, self.skew, self.forbidden = 0, 0.1, False
+
+    async def quote(self, symbol):
+        return Quote(symbol, self.price, self.clock() - timedelta(seconds=1), "ws", False)
+
+    async def top_of_book(self, symbol):
+        return self.ask, self.bid
+
+    async def price_limits(self, symbol):
+        return (int(self.price * 0.7) // 5 * 5, int(self.price * 1.3) // 5 * 5)
+
+    async def security(self, symbol):
+        return SecurityState("ETF", None, False, False, None), list(self.warnings), "TIGER 코리아밸류업"
+
+    async def commission_rate(self):
+        return Decimal("0.00015")
+
+    async def market_open(self, day):
+        return self.open_days.get(day, False)
+
+    def health(self):
+        return self.errors, self.skew, self.forbidden
+
+
+def write_insights(insights, day, *, news=True, market=True, forecast=True, at=None):
+    at = at or datetime(day.year, day.month, day.day, 14, 41, tzinfo=KST)
+    if market:
+        m = market_data()
+        m.update(date=day.isoformat(), generated_at=at.isoformat())
+        write_insight(insights, "market", day, m)
+    if news:
+        n = news_data()
+        n.update(date=day.isoformat(), generated_at=at.isoformat())
+        write_insight(insights, "news", day, n)
+    if forecast:
+        f = forecast_data()
+        f.update(date=day.isoformat(), generated_at=at.isoformat())
+        write_insight(insights, "forecast", day, f)
+
+
+class World:
+    def __init__(self, tmp_path, mode=Mode.PAPER, live_trading=False):
+        self.tmp = tmp_path
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "events.toml").write_text("updated = 2026-10-25\n", encoding="utf-8")
+        self.config = Config(app=AppConfig(mode=mode, live_trading=live_trading, paths=PathsConfig(base_dir=tmp_path)))
+        self.clock = Clock()
+        self.ledger = Ledger.open(self.config.app.paths.db_path)
+        self.gw = FakeGateway(self.clock)
+        self.paper = PaperBroker(now=self.clock)
+        self.events = []
+        self.paper.listeners.append(self.events.append)
+        self.mode = mode
+        self.app = TraderApp(self.config, self.ledger, self.gw, self.paper, PaperAccount(self.paper),
+                             mode=lambda: self.mode, now=self.clock, config_dir=cfg_dir,
+                             port_kind="paper" if mode in (Mode.PAPER, Mode.OBSERVE) else "live")
+        self.insights = self.config.app.paths.insights_dir
+
+    async def drain(self):
+        while self.events:
+            await self.app.executor.on_order_update(self.events.pop(0))
+
+    async def tick_at(self, h, m, s=0, day=None):
+        self.clock.at(h, m, s, day)
+        await self.app.tick()
+        await self.drain()
+
+    def intents(self):
+        return self.app.executor.intents_in(set(IntentState))
+
+    def alerts(self, code):
+        return self.ledger.conn.execute("SELECT COUNT(*) FROM alerts WHERE code=?", (code,)).fetchone()[0]
+
+
+async def test_full_day_paper_replay_and_next_day_stop_loss(tmp_path):
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(14, 55)
+    assert w.ledger.conn.execute("SELECT trigger, ok FROM reconciliation_runs ORDER BY id DESC").fetchone() == ("1455", 1)
+    await w.tick_at(15, 0, 1)
+    dossier = w.ledger.conn.execute("SELECT decision FROM evidence_dossiers").fetchone()
+    assert dossier == ("BUY",)
+    [intent] = w.intents()
+    assert intent["state"] == IntentState.ACCEPTED and intent["qty"] == 3
+    assert (tmp_path / "reports" / "evidence" / "20261103.md").exists()
+
+    w.paper.on_trade("496080", 26_100, 1)
+    w.paper.on_trade("496080", 26_095, 5)
+    await w.drain()
+    assert w.app.executor.intent(intent["intent_id"])["state"] == IntentState.FILLED
+    await w.tick_at(15, 15)
+    await w.tick_at(15, 20)
+    assert w.ledger.conn.execute("SELECT ok FROM reconciliation_runs ORDER BY id DESC").fetchone() == (1,)
+    assert w.ledger.strategy_cash() == w.paper.cash
+    assert w.ledger.get_state("heartbeat")
+
+    # 다음 날 장중 급락 → 손절선(평균가 × 0.97) 터치 → 즉시 매도
+    day2 = DAY1 + timedelta(days=1)
+    w.clock.at(10, 0, day=day2)
+    avg = w.ledger.position("496080").cost_basis_krw / 3
+    stop_px = int(avg * 0.97) // 5 * 5
+    w.gw.price, w.gw.ask, w.gw.bid = stop_px + 10, stop_px + 15, stop_px + 10
+    await w.app.on_trade("496080", stop_px + 10, w.clock())
+    assert len(w.intents()) == 1  # 아직 손절선 위
+    w.gw.price, w.gw.ask, w.gw.bid = stop_px, stop_px + 5, stop_px
+    await w.app.on_trade("496080", stop_px, w.clock())
+    sell = [i for i in w.intents() if i["side"] == "SELL"]
+    assert len(sell) == 1 and sell[0]["state"] == IntentState.ACCEPTED
+    w.paper.on_trade("496080", stop_px + 5, 3)
+    await w.drain()
+    assert w.ledger.position("496080").qty == 0 and w.paper.holdings["496080"] == 0
+    assert w.ledger.strategy_cash() == w.paper.cash
+    w.ledger.check_invariant()
+    assert w.alerts("STOP_LOSS_TRIGGERED") == 1
+
+
+async def test_holiday_makes_no_decision(tmp_path):
+    w = World(tmp_path)
+    w.gw.open_days[DAY1] = False
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    assert w.ledger.conn.execute("SELECT COUNT(*) FROM evidence_dossiers").fetchone()[0] == 0
+
+
+async def test_missing_news_job_holds(tmp_path):
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1, news=False)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    row = w.ledger.conn.execute("SELECT decision, reason_codes FROM evidence_dossiers").fetchone()
+    assert row[0] == "HOLD" and "V1_NO_DATA" in json.loads(row[1])
+    assert w.intents() == []
+
+
+async def test_delayed_market_job_holds(tmp_path):
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 13, 0, tzinfo=KST))  # 2시간 전 결과
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    row = w.ledger.conn.execute("SELECT decision, reason_codes FROM evidence_dossiers").fetchone()
+    assert row[0] == "HOLD" and "L2_NO_DATA" in json.loads(row[1])
+
+
+async def test_restart_after_decision_does_not_repeat(tmp_path):
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    w2 = TraderApp(w.config, w.ledger, w.gw, w.paper, PaperAccount(w.paper), mode=lambda: Mode.PAPER, now=w.clock,
+                   config_dir=tmp_path / "config")
+    w.clock.at(15, 3)
+    await w2.startup()
+    await w2.tick()
+    assert w.ledger.conn.execute("SELECT COUNT(*) FROM evidence_dossiers").fetchone()[0] == 1
+    assert len(w.paper.orders) == 1
+
+
+async def test_observe_mode_records_dossier_but_never_orders(tmp_path):
+    w = World(tmp_path, mode=Mode.OBSERVE)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    assert w.ledger.conn.execute("SELECT decision FROM evidence_dossiers").fetchone() == ("BUY",)
+    assert w.intents() == [] and not w.paper.orders
+
+
+async def test_approve_mode_without_live_flag_never_sends(tmp_path):
+    w = World(tmp_path, mode=Mode.APPROVE, live_trading=False)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    [intent] = w.intents()
+    assert intent["state"] == IntentState.REJECTED
+    assert "LIVE_TRADING_DISABLED" in intent["risk_result_json"]
+    assert not w.paper.orders
+
+
+async def test_approve_mode_flow_with_grant_and_expiry(tmp_path):
+    w = World(tmp_path, mode=Mode.APPROVE, live_trading=True)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    [intent] = w.intents()
+    assert intent["state"] == IntentState.AWAITING_USER
+    w.clock.at(15, 4)
+    w.app.approvals.grant(intent["intent_id"][:8], by="cli")
+    await w.tick_at(15, 4, 2)  # 트레이더가 재검증 후 제출 (테스트에선 페이퍼 포트)
+    assert w.app.executor.intent(intent["intent_id"])["state"] == IntentState.ACCEPTED
+
+    w2 = World(tmp_path / "b", mode=Mode.APPROVE, live_trading=True)
+    write_insights(w2.insights, DAY1)
+    await w2.app.startup()
+    await w2.tick_at(15, 0, 1)
+    await w2.tick_at(15, 10, 1)
+    [i2] = w2.intents()
+    assert i2["state"] == IntentState.EXPIRED and w2.alerts("APPROVAL_EXPIRED") == 1
+
+
+async def test_kill_switch_blocks_decision_order(tmp_path):
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    w.app.kill.activate("test")
+    await w.tick_at(15, 0, 1)
+    [intent] = w.intents()
+    assert intent["state"] == IntentState.REJECTED and "KILL_SWITCH" in intent["risk_result_json"]
+
+
+async def test_cli_stop_request_cancels_open_orders(tmp_path):
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    w.ledger.set_state("cancel_all_requested", "now")
+    await w.tick_at(15, 1)
+    assert w.intents()[0]["state"] == IntentState.CANCELED
+    assert w.ledger.get_state("cancel_all_requested") is None
+
+
+async def test_end_of_day_cancels_unfilled_buy(tmp_path):
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    await w.tick_at(15, 15)
+    assert w.intents()[0]["state"] == IntentState.CANCELED
+
+
+async def test_api_errors_and_clock_skew_trigger_halt_buy(tmp_path):
+    w = World(tmp_path)
+    await w.app.startup()
+    w.gw.errors = 3
+    await w.tick_at(14, 0)
+    assert w.app.kill.halt_state(DAY1).value == "HALT_BUY"
+
+
+async def test_paper_and_live_mode_port_mismatch_refuses(tmp_path):
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    w.mode = Mode.APPROVE  # CLI로 바꿨지만 페이퍼 포트로 시작됨 → 재시작 전까지 주문 안 함
+    await w.tick_at(15, 0, 1)
+    assert w.intents() == [] and w.alerts("MODE_PORT_MISMATCH") == 1
+
+
+async def test_daily_report_and_backup_after_replay(tmp_path):
+    from scripts.backup import backup
+    from scripts.daily_report import build_report
+
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    w.paper.on_trade("496080", 26_000, 3)
+    await w.drain()
+    await w.tick_at(15, 20)
+    text = build_report(w.ledger, w.config, DAY1, tmp_path / "config")
+    for section in ("## 상태", "## 근거 카드", "## 뉴스 위험도", "## Timestral 예측", "## 주문·체결", "## 손익",
+                    "## 대사", "## 경고·오류", "## 다음 거래일 이벤트"):
+        assert section in text
+    assert "**BUY**" in text and "체결" in text and "FILLED" in text
+    path = backup(w.config.app.paths.db_path, tmp_path / "bk", datetime(2026, 11, 3, 16, 0))
+    import sqlite3
+
+    assert sqlite3.connect(path).execute("SELECT COUNT(*) FROM fills").fetchone()[0] >= 1
+    for i in range(16):
+        backup(w.config.app.paths.db_path, tmp_path / "bk", datetime(2026, 11, 4, 16, 0) + timedelta(days=i))
+    assert len(list((tmp_path / "bk").glob("*.sqlite3"))) == 14
+
+
+def test_recent_q90_reads_0_9_quantile(tmp_path):
+    import math
+
+    w = World(tmp_path)
+    levels = [0.01] + [round(0.05 * i, 2) for i in range(1, 20)] + [0.99]
+    for v in (0.02, -0.01):
+        qs = [v if lv == 0.9 else lv for lv in levels]
+        w.ledger.conn.execute("INSERT INTO forecasts(run_at, status, quantiles_json) VALUES (?,?,?)",
+                              ("2026-11-03T14:40:00+09:00", "OK", json.dumps(qs)))
+    assert w.app._recent_q90() == pytest.approx([math.expm1(0.02), math.expm1(-0.01)])
