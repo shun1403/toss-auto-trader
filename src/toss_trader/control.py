@@ -52,6 +52,9 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("kind", choices=["dividend", "ignore"])
     ck = sub.add_parser("check", help="API 연결과 화이트리스트 후보 점검")
     ck.add_argument("--symbols", default=None)
+    db = sub.add_parser("dashboard", help="브라우저 대시보드 (http://127.0.0.1:8765)")
+    db.add_argument("--port", type=int, default=8765)
+    db.add_argument("--no-browser", action="store_true")
     pc = sub.add_parser("path-check", help="실거래 16-1: 체결되지 않을 가격 1주 매수 → 접수 확인 → 즉시 취소")
     pc.add_argument("--yes", action="store_true", help="확인 질문 생략")
     return p
@@ -354,6 +357,10 @@ def main(argv: list[str] | None = None) -> int:
                 return cmd_classify(config, args.id, args.kind)
             case "check":
                 return asyncio.run(_cmd_check(config, args.symbols))
+            case "dashboard":
+                from toss_trader.dashboard.server import serve
+
+                return serve(config, port=args.port, config_dir=Path(args.config_dir), open_browser=not args.no_browser)
             case "path-check":
                 return asyncio.run(path_check(config, confirm=(lambda _t: True) if args.yes else None,
                                               config_dir=Path(args.config_dir)))

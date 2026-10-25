@@ -1,102 +1,191 @@
 # toss-auto-trader
 
-토스증권 Open API로 최초 배정금 100,000원과 그 내부 수익만 운용하는 근거 기반 자동매매 시스템.
+토스증권 Open API로 **최초 배정금 100,000원과 그 안에서 생긴 수익만** 운용하는 근거 기반 자동매매 시스템입니다.
 
 - 대상: 국내 주식형 ETF 1종목 (기본 TIGER 코리아밸류업 496080), 정수 주, 지정가
-- 판단: 추세(필수) + 시장 흐름 + Timestral 예측 + 뉴스·이벤트 거부권 → 근거 카드 기록
-- 안전: 독립 위험 게이트, 내부 원장·대사, 외부 입금 격리, 킬 스위치, fail closed
-- 운영: 집 PC (Windows), NSSM 서비스 + 작업 스케줄러
+- 판단: 추세(필수) + 시장 흐름 + Timestral 예측 + 뉴스·이벤트 거부권 → 매일 근거 카드로 기록
+- 안전: 독립 위험 게이트, 내부 원장·대사, 외부 입금 격리, 킬 스위치, 모르면 사지 않음(fail closed)
+- 운영: 집 PC (Windows) — 원클릭 설치, 브라우저 대시보드
 
-전체 설계와 구현 순서는 [docs/PLAN.md](docs/PLAN.md)를 따른다. 운영 절차는 [docs/OPERATIONS.md](docs/OPERATIONS.md),
-장애 대응은 [docs/INCIDENT_RESPONSE.md](docs/INCIDENT_RESPONSE.md)를 본다.
+> 이 시스템은 손실 통제와 실행 정확성을 목표로 하며 **수익을 보장하지 않습니다.**
+> 처음에는 **관찰 모드**로 설치되어 실제 주문을 하지 않습니다.
 
-> 이 시스템은 손실 통제와 실행 정확성을 목표로 하며 수익을 보장하지 않는다.
+![대시보드](docs/images/dashboard-desktop-light.png)
 
-## 구성
+---
 
-| 프로세스 | 실행 방식 | 하는 일 |
+## 빠른 시작 (Windows)
+
+### 1. 미리 준비할 것 (사람만 할 수 있는 일)
+
+| 준비물 | 어디서 | 비고 |
 |---|---|---|
-| 트레이더 `toss_trader.main` | NSSM 서비스(상시) | 시세·주문 이벤트(WS), 15:00 판단, 위험 게이트, 주문, 대사, 장중 손절 |
-| `news_job` | 평일 08:30·14:25 | 네이버 뉴스 수집 → LLM 위험 분류 (거부권만) |
-| `market_job` | 평일 14:30 | 지수·수급·해외·환율·변동성 지표 + 예측 입력 생성 |
-| `forecast/forecast_job.py` | 평일 14:40 (별도 가상환경) | Timestral 5일 분포 예측 |
-| `healthcheck`·`ip_watch` | 5분마다 | 하트비트 감시, 공인 IP 변경 감지 |
-| `backup`·`daily_report` | 평일 16:00 | SQLite 백업(14일), 일일 리포트 |
-| `notify_agent` | 로그온 시 | 알림을 Windows 토스트로 표시 |
-| `telegram_bot` | (선택) 상시 | 외출 중 알림·`/status`·`/stop`·승인 |
+| 토스증권 Open API 키 | 토스증권 WTS → 설정 → Open API | Client ID / Secret |
+| 네이버 검색 API 키 | [네이버 개발자센터](https://developers.naver.com) → 애플리케이션 등록 → 검색 | 무료, 뉴스 수집용 |
+| Claude API 키 | [Anthropic Console](https://console.anthropic.com) | 뉴스 위험 분류용(소액) |
+| 자동매매 전용 계좌 | 토스증권 | 100,000원만 입금, 미수·신용 끄기 |
 
-트레이더는 분석 작업의 결과(`state/insights/*.json`)만 읽는다. 분석 작업이 실패하거나 늦으면 해당 근거를 "실패"로 보고 매수하지 않는다.
+키가 아직 없어도 설치는 할 수 있습니다. 설치 중 키 입력 단계에서 Enter로 건너뛰고, 키를 받은 뒤 `setup.bat`을 다시 실행하면 됩니다.
 
-## 설치 (Windows 운영 PC)
+### 2. 내려받기
 
-1. Python 3.13, [uv](https://docs.astral.sh/uv/), [NSSM](https://nssm.cc/) 설치. 코드를 `C:\toss-trader`에 둔다.
-2. 전용 로컬 사용자 `trader`(표준 권한)를 만든다.
-3. 관리자 PowerShell에서 설치 스크립트를 실행한다.
-   ```powershell
-   cd C:\toss-trader
-   powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -NssmPath C:\tools\nssm.exe
-   ```
-   디렉터리·권한(icacls), 비밀 파일 양식, NSSM 서비스, 작업 스케줄러가 등록되고 전원 설정 점검 결과가 출력된다.
-4. `C:\ProgramData\toss-trader\secrets.env`에 키를 채운다(저장소에 절대 커밋하지 않는다).
-   `TOSS_CLIENT_ID`, `TOSS_CLIENT_SECRET`, (선택) `TOSS_ACCOUNT_SEQ`, `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`, `LLM_API_KEY`,
-   (Task 19) `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
-5. 토스증권 WTS → 설정 → Open API → 허용 IP에 집 공인 IP를 등록한다.
-6. 설정 파일을 만든다: `config\*.example.toml`을 같은 이름의 `.toml`로 복사해 필요한 값만 바꾼다
-   (`app`, `risk`, `strategy`, `news`). `config\events.toml`은 공식 일정으로 확인해 갱신한다.
-7. 최신 API 스펙을 받아 차이를 확인한다: `uv run python scripts\fetch_spec.py` → `spec\`
-8. 연결 점검: `uv run toss-trader check` (계좌 수, 화이트리스트 후보의 ETF 여부·레버리지·유의사항·스프레드, 장 운영 정보)
-9. Timestral 가상환경(선택, L3는 처음에 shadow): `forecast\pyproject.toml` 주석의 절차대로 설치하고
-   `docs\THIRD_PARTY.md`의 가중치 라이선스 항목을 채운다.
+- **git이 있으면(권장, 업데이트가 쉬움)**
+  ```powershell
+  git clone https://github.com/shun1403/toss-auto-trader.git C:\toss-trader
+  ```
+- **git이 없으면:** GitHub 페이지의 **Code → Download ZIP** → 압축 풀기
 
-개발 환경(어느 OS든): `uv sync` → `uv run pytest` → `uv run python scripts/check_forbidden.py`
+### 3. `setup.bat` 더블클릭
 
-## 실행 모드
+관리자 권한을 한 번 물어본 뒤 아래를 **자동으로** 합니다.
+
+1. 프로그램을 `C:\toss-trader`에 둡니다(다른 폴더에서 실행했으면 그리로 복사).
+2. uv · Python 3.13 · NSSM을 설치합니다(`C:\toss-trader\tools`).
+3. 의존성(`.venv`)을 설치합니다.
+4. 서비스 전용 사용자 `trader`를 만듭니다(임의 암호, 로그인 화면에서 숨김).
+5. 설정 파일(`config\*.toml`)을 기본값으로 만듭니다.
+6. API 키를 입력받아 `C:\ProgramData\toss-trader\secrets.env`에 저장합니다(관리자·`trader`만 읽기 가능).
+7. 트레이더 서비스와 예약 작업(뉴스·시장·예측·감시·백업·리포트·대시보드)을 등록합니다.
+8. **공인 IP를 보여 줍니다 → 토스 WTS의 허용 IP에 등록하고 Enter** → API 스펙을 저장하고 연결을 점검합니다.
+9. 서비스를 관찰 모드로 시작하고 대시보드를 엽니다. 바탕화면에 **"자동매매 대시보드"** 바로가기가 생깁니다.
+
+### 4. 업데이트
+
+`update.bat` 더블클릭 → 최신 코드 받기(git), 의존성 맞추기, 서비스 재시작이 진행됩니다. 설정·키·DB는 그대로 둡니다.
+ZIP으로 받은 경우에는 새 ZIP을 풀고 `setup.bat`을 다시 실행하면 같은 효과입니다.
+
+---
+
+## 대시보드
+
+`http://127.0.0.1:8765` — 로그온하면 자동으로 켜집니다(바탕화면 바로가기 또는 `dashboard.bat`).
+보안을 위해 **이 PC에서만** 열리고, 버튼 동작에는 서버가 시작할 때 만든 보안 토큰이 필요합니다.
+
+| 영역 | 보여 주는 것 |
+|---|---|
+| 상단 상태 칩 | 정상 / 매수 중지 / 전체 중지 · 모드 · 실주문 가능 여부 · 트레이더 실행 여부 · **긴급정지** 버튼 |
+| 승인 요청 배너 | 승인 모드에서 15:00 판단이 나오면 주문 내용과 15:10 마감까지 남은 시간 · **승인 / 거절** |
+| 평가 자산 | 현금 + 보유 평가, 최초 배정금 대비 손익(상승 빨강 ▲ / 하락 파랑 ▼), 자산 추이 그래프(표로 보기 지원) |
+| 한도 미터 | 오늘 확정손익(한도 2,000원), 최고점 대비 낙폭(한도 5,000원) |
+| 오늘의 근거 카드 | 추세·시장 흐름·Timestral·뉴스·이벤트·종목 상태별 통과/실패와 판단 사유 |
+| 분석 작업·대사 | 뉴스·시장 지표·예측 결과의 최신 여부, 최근 대사 결과 |
+| 주문·체결·알림 | 최근 주문 상태, 체결 내역, 경고·오류 |
+| 운영 모드 | 관찰 / 페이퍼 / 승인 전환(자동은 설정 파일로만) |
+| 격리된 입금 | 분배금으로 편입 / 제외 |
+
+<p>
+  <img src="docs/images/dashboard-desktop-dark.png" width="64%" alt="다크 모드">
+  <img src="docs/images/dashboard-mobile.png" width="30%" alt="좁은 화면">
+</p>
+
+예시 데이터로 미리 보기(실제 DB·API를 건드리지 않음): `uv run python scripts/demo_dashboard.py`
+
+밖에서는 텔레그램 봇(`/status`, `/stop`, 승인 버튼)을 씁니다. `secrets.env`에 `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`를 넣고 `setup.bat`을 다시 실행하면 등록됩니다.
+
+---
+
+## 운영 단계
+
+| 단계 | 모드 | 할 일 | 넘어가는 조건 |
+|---|---|---|---|
+| 1 | 관찰 (설치 직후) | 매일 근거 카드 확인 | 근거가 납득됨 |
+| 2 | 백테스트 | `scripts\backfill.py` → `scripts\backtest.py` | 비용 포함 손익 > 0, 최대 낙폭 < 10%, 거래 20회 이상 |
+| 3 | 페이퍼 | 대시보드에서 '페이퍼'로 바꾸고 트레이더 재시작, 최소 10거래일 | 중복 주문·대사 오류·누락 0건, 긴급정지·재부팅 실습 |
+| 4 | 실거래 경로 점검 | `live_trading = true`, `state\LIVE_ARMED`, 승인 모드 → `toss-trader path-check` 3회 | 접수·취소·대사 정상 |
+| 5 | 승인 운영 | 매 주문 대시보드·텔레그램·CLI로 승인 | 10거래일 무사고 |
+| 6 | 자동 | `config\app.toml`의 `mode = "auto"` (텔레그램 필수) | 사용자 판단 |
+
+자세한 절차는 [docs/OPERATIONS.md](docs/OPERATIONS.md), 문제가 생기면 [docs/INCIDENT_RESPONSE.md](docs/INCIDENT_RESPONSE.md)를 봅니다.
+실거래 전에는 [docs/VALIDATION_TEMPLATE.md](docs/VALIDATION_TEMPLATE.md)를 채웁니다. 전체 설계는 [docs/PLAN.md](docs/PLAN.md)입니다.
+
+### 실행 모드
 
 | 모드 | 주문 | 바꾸는 방법 |
 |---|---|---|
-| `observe` (기본) | 없음. 근거 카드만 기록 | `toss-trader mode observe` |
-| `paper` | 내부 페이퍼 브로커(실제 시세로 체결 모사) | `toss-trader mode paper` |
-| `approve` | 실주문, 매 주문 CLI 승인(15:10 마감) | `toss-trader mode approve` |
-| `auto` | 실주문, 승인 없이 | `config\app.toml`의 `mode = "auto"` + 재시작 (텔레그램 도입 후) |
+| `observe` 관찰 (기본) | 없음. 근거 카드만 기록 | 대시보드 또는 `toss-trader mode observe` |
+| `paper` 페이퍼 | 내부 페이퍼 브로커(실제 시세로 체결 모사) | 대시보드 또는 `toss-trader mode paper` |
+| `approve` 승인 | 실주문, 매 주문 승인(15:10 마감) | 대시보드 또는 `toss-trader mode approve` |
+| `auto` 자동 | 실주문, 승인 없이 | `config\app.toml`의 `mode = "auto"` + 재시작 (텔레그램 도입 후) |
 
-실주문은 세 조건이 모두 있어야 나간다: `config\app.toml`의 `live_trading = true`, `state\LIVE_ARMED` 파일, `approve`/`auto` 모드.
-페이퍼 ↔ 실주문 모드 전환은 트레이더 재시작이 필요하다(주문 경로가 시작할 때 정해짐).
+실주문은 세 조건이 모두 있어야 나갑니다: `config\app.toml`의 `live_trading = true`, `state\LIVE_ARMED` 파일, `approve`/`auto` 모드.
+페이퍼 ↔ 실주문 모드 전환 뒤에는 트레이더를 재시작해야 합니다(`nssm restart toss-trader`).
+
+---
+
+## 매일 돌아가는 것
+
+| 프로세스 | 실행 | 하는 일 |
+|---|---|---|
+| 트레이더 `toss_trader.main` | 서비스(상시) | 시세·주문 이벤트, 15:00 판단, 위험 게이트, 주문, 대사, 장중 손절 |
+| `news_job` | 평일 08:30·14:25 | 네이버 뉴스 수집 → LLM 위험 분류(거부권만) |
+| `market_job` | 평일 14:30 | 지수·수급·해외·환율·변동성 지표 + 예측 입력 생성 |
+| `forecast/forecast_job.py` | 평일 14:40 (별도 가상환경, 선택) | Timestral 5일 분포 예측 |
+| `healthcheck`·`ip_watch` | 5분마다 | 트레이더 하트비트 감시, 공인 IP 변경 감지 |
+| `backup`·`daily_report` | 평일 16:00 | SQLite 백업(14일), 일일 리포트 `reports\daily\` |
+| `notify_agent`·대시보드 | 로그온 시 | Windows 토스트 알림, 브라우저 대시보드 |
+| `telegram_bot` | 부팅 시 (선택) | 외출 중 알림·명령·승인 |
+
+트레이더는 분석 작업 결과(`state\insights\*.json`)를 읽기만 합니다. 분석 작업이 실패하거나 늦으면 해당 근거를 "실패"로 보고 사지 않습니다.
 
 ## CLI
 
 ```text
-uv run toss-trader status                 # 모드, 중지 상태, 전략 현금, 보유, 미체결, 오늘 손익, 근거 카드
-uv run toss-trader stop                   # 긴급정지: 킬 스위치 + 미체결 전부 취소 (트레이더가 꺼져 있어도 동작)
-uv run toss-trader resume --confirm       # 중지 해제
-uv run toss-trader mode observe|paper|approve
-uv run toss-trader pending                # 승인 대기 주문
-uv run toss-trader approve <id> / reject <id>
-uv run toss-trader evidence [YYYY-MM-DD]  # 근거 카드
-uv run toss-trader classify <id> dividend|ignore   # 격리된 입금 분류
-uv run toss-trader check                  # API·화이트리스트 점검
-uv run toss-trader path-check             # 실거래 16-1 경로 점검 (체결 안 될 가격 1주 → 즉시 취소)
+toss-trader status                 # 모드, 중지 상태, 전략 현금, 보유, 미체결, 오늘 손익, 근거 카드
+toss-trader dashboard              # 브라우저 대시보드
+toss-trader stop                   # 긴급정지: 킬 스위치 + 미체결 전부 취소 (트레이더가 꺼져 있어도 동작)
+toss-trader resume --confirm       # 중지 해제
+toss-trader mode observe|paper|approve
+toss-trader pending                # 승인 대기 주문
+toss-trader approve <id> / reject <id>
+toss-trader evidence [YYYY-MM-DD]  # 근거 카드
+toss-trader classify <id> dividend|ignore
+toss-trader check                  # API·화이트리스트 점검
+toss-trader path-check             # 실거래 경로 점검 (체결 안 될 가격 1주 → 즉시 취소)
+```
+
+`C:\toss-trader`에서 `.venv\Scripts\toss-trader.exe <명령>` 또는 `uv run toss-trader <명령>`으로 실행합니다.
+
+## Timestral 예측 (선택)
+
+L3 예측은 처음에 shadow(기록만, 판단에 미사용)라서 설치하지 않아도 시스템이 동작합니다. 설치하려면:
+1. `docs\THIRD_PARTY.md`의 가중치 라이선스 항목을 먼저 확인
+2. `forecast\pyproject.toml` 주석의 절차로 `forecast\.venv` 생성
+3. `setup.bat` 다시 실행 → `forecast_job` 예약 작업이 등록됨
+
+## 개발 (어느 OS든)
+
+```bash
+uv sync
+uv run pytest                              # 전체 테스트
+uv run python scripts/check_forbidden.py   # 출금·이체·시장가 금지어 검사
+uv run python scripts/demo_dashboard.py    # 예시 데이터 대시보드
 ```
 
 ## 저장소 구조
 
 ```text
+setup.bat · update.bat · dashboard.bat     원클릭 설치·업데이트·대시보드
 config/      설정 예시(*.example.toml), 이벤트 일정(events.toml)
 src/toss_trader/
-  config.py logsetup.py money.py models.py auth.py broker.py ws_client.py market_data.py
-  insights/  market_job.py news_job.py llm_client.py events.py forecast_input.py reader.py
-  evidence.py strategy.py risk.py approval.py execution.py paper_broker.py live_broker.py
-  ledger.py reconciliation.py kill_switch.py control.py notifier.py notify_agent.py
-  telegram_bot.py backtest.py main.py runtime.py checks.py
+  dashboard/                  브라우저 대시보드(로컬 서버 + 화면)
+  insights/                   market_job · news_job · llm_client · events · forecast_input · reader
+  main.py                     트레이더 서비스
+  evidence.py strategy.py     근거 결합·근거 카드·청산 규칙·Signal
+  risk.py                     독립 위험 게이트 (ApprovedOrder 발급 유일 지점)
+  execution.py approval.py    주문 상태 머신·승인
+  paper_broker.py live_broker.py broker.py auth.py ws_client.py market_data.py
+  ledger.py reconciliation.py kill_switch.py control.py notifier.py notify_agent.py telegram_bot.py
+  backtest.py config.py logsetup.py money.py models.py runtime.py checks.py
 forecast/    Timestral 전용(별도 가상환경): forecast_job.py, rolling.py
-scripts/     install_windows.ps1, fetch_spec.py, backfill.py, backtest.py, daily_report.py,
-             healthcheck.py, ip_watch.py, backup.py, evidence_review.py, check_forbidden.py
-docs/        PLAN.md, OPERATIONS.md, INCIDENT_RESPONSE.md, THIRD_PARTY.md, VALIDATION_TEMPLATE.md
-state/ logs/ reports/ data/   (gitignore) 런타임 상태·로그·리포트·백테스트 데이터
+scripts/     setup.ps1, update.ps1, install_windows.ps1, fetch_spec.py, backfill.py, backtest.py,
+             daily_report.py, healthcheck.py, ip_watch.py, backup.py, evidence_review.py, demo_dashboard.py
+docs/        PLAN.md, OPERATIONS.md, INCIDENT_RESPONSE.md, THIRD_PARTY.md, VALIDATION_TEMPLATE.md, images/
+state/ logs/ reports/ data/ tools/   (gitignore) 런타임 상태·로그·리포트·백테스트 데이터·설치 도구
 ```
 
 ## 보안
 
-- API 키·계좌 정보는 저장소에 절대 커밋하지 않는다. 비밀 파일은 `C:\ProgramData\toss-trader\secrets.env`에 둔다.
-- `state/`, `logs/`, `reports/`, `.env*`는 `.gitignore`로 제외한다.
-- 로그는 비밀값·토큰을 `[REDACTED]`로, 계좌번호류는 끝 2자리만 남긴다.
-- 출금·이체 코드는 없다. CI가 `withdraw|transfer|출금|이체`와 하드코딩된 시장가 주문을 검사한다.
+- API 키·계좌 정보는 저장소에 절대 커밋하지 않습니다. 비밀 파일은 `C:\ProgramData\toss-trader\secrets.env`에만 둡니다.
+- 로그·대시보드·텔레그램 메시지는 비밀값·토큰을 `[REDACTED]`로, 계좌번호류는 끝 2자리만 남깁니다.
+- 대시보드는 127.0.0.1에만 열리고, 조작에는 보안 토큰과 접속 주소 검사가 필요합니다.
+- 출금·이체 코드는 없습니다. CI가 `withdraw|transfer|출금|이체`와 하드코딩된 시장가 주문을 검사합니다.
