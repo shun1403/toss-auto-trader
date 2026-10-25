@@ -1,0 +1,102 @@
+"""백테스트 실행 (Task 10). `uv run python scripts/backtest.py`
+
+- data/*.csv(backfill.py 결과)를 읽고, 496080 상장 이전 구간은 KODEX 200(069500)을 가격 수준 환산해 이어 붙인다.
+- 과거 이벤트 일정: config/events_history.toml(선택). 없으면 계산되는 동시 만기일만 반영.
+- Timestral 롤링 예측: data/forecasts_rolling.csv(선택, forecast/rolling.py 결과).
+- `--emit-forecast-inputs DIR`: 롤링 예측용 입력 JSON을 5거래일 간격으로 만든다(그 시점까지 데이터만).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from toss_trader.backtest import BacktestData, load_bars_csv, splice_proxy, write_report
+from toss_trader.config import load_config
+from toss_trader.insights.events import load_events
+from toss_trader.insights.forecast_input import build_forecast_input
+from toss_trader.insights.market_job import DailyBar, FlowDay
+
+KST = ZoneInfo("Asia/Seoul")
+
+
+def _daily(bars):
+    return [DailyBar(b.date, b.close) for b in bars]
+
+
+def load_data(data_dir: Path, config_dir: Path) -> tuple[BacktestData, list[str]]:
+    notes = []
+    etf = load_bars_csv(data_dir / "496080.csv")
+    proxy = load_bars_csv(data_dir / "069500.csv")
+    bars, factor = splice_proxy(proxy, etf)
+    notes.append(f"{etf[0].date} 이전은 KODEX 200(069500)을 ×{factor:.5f} 환산해 사용(대리 지표 구간)")
+    with (data_dir / "flows_KOSPI.csv").open(encoding="utf-8") as f:
+        flows = [FlowDay(date.fromisoformat(r["date"]), int(r["net_krw"])) for r in csv.DictReader(f)]
+    events = None
+    hist = config_dir / "events_history.toml"
+    if hist.exists():
+        events = load_events(hist)
+        notes.append(f"과거 이벤트 일정: {len(events.events)}건")
+    else:
+        notes.append("과거 이벤트 일정 파일 없음: 동시 만기일만 반영")
+    forecasts: dict[date, list[float]] = {}
+    fc = data_dir / "forecasts_rolling.csv"
+    if fc.exists():
+        with fc.open(encoding="utf-8") as f:
+            for r in csv.reader(f):
+                if r and r[0] != "date":
+                    forecasts[date.fromisoformat(r[0])] = [float(x) for x in r[1:]]
+        notes.append(f"Timestral 롤링 예측: {len(forecasts)}개 시점")
+    data = BacktestData(
+        bars=bars, kospi=_daily(load_bars_csv(data_dir / "KOSPI.csv")), flows=flows,
+        spy=_daily(load_bars_csv(data_dir / "SPY.csv")), events=events, forecasts=forecasts,
+    )
+    return data, notes
+
+
+def emit_forecast_inputs(data: BacktestData, out_dir: Path, step: int, warmup: int) -> int:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for i in range(warmup, len(data.bars), step):
+        t = data.bars[i].date
+        payload = build_forecast_input(
+            today=t, symbol=data.symbol, etf=_daily(data.bars[:i]), proxy=_daily(data.bars[:i]),
+            kospi=[k for k in data.kospi if k.date < t], flows=[f for f in data.flows if f.date < t],
+            event_dates=set(), holidays=set(), horizon=5,
+            generated_at=datetime(t.year, t.month, t.day, 14, 40, tzinfo=KST),
+        )
+        (out_dir / f"forecast-input-{t.strftime('%Y%m%d')}.json").write_text(json.dumps(payload), encoding="utf-8")
+        n += 1
+    return n
+
+
+def main() -> int:
+    p = argparse.ArgumentParser()
+    p.add_argument("--config-dir", default="config")
+    p.add_argument("--data-dir", default="data")
+    p.add_argument("--reports-dir", default="reports")
+    p.add_argument("--commission", default="0.00015", help="주문 전 GET /commissions로 확인한 값")
+    p.add_argument("--warmup", type=int, default=260)
+    p.add_argument("--force", action="store_true", help="검증 구간 재평가(보고서에 기록됨)")
+    p.add_argument("--emit-forecast-inputs", default=None)
+    p.add_argument("--step", type=int, default=5)
+    args = p.parse_args()
+    config = load_config(args.config_dir)
+    data, notes = load_data(Path(args.data_dir), Path(args.config_dir))
+    if args.emit_forecast_inputs:
+        n = emit_forecast_inputs(data, Path(args.emit_forecast_inputs), args.step, args.warmup)
+        print(f"롤링 예측 입력 {n}개 생성 → forecast/rolling.py로 예측")
+        return 0
+    path = write_report(data, config.strategy, config.risk, Path(args.reports_dir),
+                        commission_rate=Decimal(args.commission), warmup=args.warmup, notes=notes, force=args.force)
+    print(f"보고서: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
