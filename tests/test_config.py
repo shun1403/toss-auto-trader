@@ -53,13 +53,15 @@ def test_app_defaults_are_safe():
 
 
 def test_example_files_match_code_defaults():
-    for name in ("app", "risk", "strategy"):
+    for name in ("app", "risk", "strategy", "news"):
         assert (ROOT / "config" / f"{name}.example.toml").is_file()
     cfg = load_config(ROOT / "config", use_examples=True)
     assert cfg.risk == RiskConfig()
     assert cfg.app.mode == AppConfig().mode
     assert cfg.app.live_trading is False
     assert cfg.strategy == StrategyConfig()
+    assert cfg.news.llm.model == "claude-haiku-5-5"
+    assert "코스피" in cfg.news.keywords and len(cfg.news.constituent_keywords) == 10
 
 
 def test_missing_config_files_fall_back_to_defaults(tmp_path):

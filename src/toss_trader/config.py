@@ -189,6 +189,33 @@ class StrategyConfig(_Strict):
     schedule: Schedule = Schedule()
 
 
+# ---------------------------------------------------------------- news (6.5)
+
+
+class LlmConfig(_Strict):
+    provider: Literal["claude", "mistral"] = "claude"
+    model: str = "claude-haiku-5-5"
+    effort: Literal["low", "medium", "high"] = "low"  # Claude 전용
+    max_tokens: int = 4096
+    timeout_sec: float = 60.0
+
+
+class NewsConfig(_Strict):
+    market_keywords: list[str] = Field(
+        default_factory=lambda: ["코스피", "증시", "외국인 순매도", "기준금리", "환율", "FOMC", "밸류업"]
+    )
+    constituent_keywords: list[str] = Field(default_factory=list)
+    per_keyword: int = 100
+    lookback_hours: int = 24
+    title_similarity: float = 0.9
+    max_articles_for_llm: int = 300
+    llm: LlmConfig = LlmConfig()
+
+    @property
+    def keywords(self) -> list[str]:
+        return list(dict.fromkeys([*self.market_keywords, *self.constituent_keywords]))
+
+
 # ---------------------------------------------------------------- app
 
 
@@ -260,9 +287,15 @@ class Config(_Strict):
     app: AppConfig = AppConfig()
     risk: RiskConfig = RiskConfig()
     strategy: StrategyConfig = StrategyConfig()
+    news: NewsConfig = NewsConfig()
 
 
-_SECTIONS: dict[str, type[_Strict]] = {"app": AppConfig, "risk": RiskConfig, "strategy": StrategyConfig}
+_SECTIONS: dict[str, type[_Strict]] = {
+    "app": AppConfig,
+    "risk": RiskConfig,
+    "strategy": StrategyConfig,
+    "news": NewsConfig,
+}
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -271,7 +304,7 @@ def _read_toml(path: Path) -> dict[str, Any]:
 
 
 def load_config(config_dir: Path | str = "config", *, use_examples: bool = False) -> Config:
-    """`config_dir/{app,risk,strategy}.toml`을 읽는다.
+    """`config_dir/{app,risk,strategy,news}.toml`을 읽는다.
 
     `use_examples=True`면 `*.example.toml`을 읽는다(테스트·초기 점검용).
     """

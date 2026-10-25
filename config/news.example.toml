@@ -1,0 +1,22 @@
+# 뉴스 수집·분류 (계획서 6.5). config/news.toml로 복사해서 사용한다.
+
+market_keywords = ["코스피", "증시", "외국인 순매도", "기준금리", "환율", "FOMC", "밸류업"]
+
+# 지수 대형 구성 종목 상위 10개. 월 1회 운용사(TIGER 코리아밸류업) 구성 종목 자료로 갱신한다.
+# 아래는 형식 예시이며, 실제 상위 종목과 다를 수 있다.
+constituent_keywords = [
+  "삼성전자", "SK하이닉스", "현대차", "기아", "KB금융",
+  "신한지주", "셀트리온", "하나금융지주", "삼성물산", "NAVER",
+]
+
+per_keyword = 100          # 네이버 검색 API display 최대값
+lookback_hours = 24
+title_similarity = 0.9     # 제목 유사도 중복 제거 기준
+max_articles_for_llm = 300
+
+[llm]
+provider = "claude"        # claude | mistral
+model = "claude-haiku-5-5" # Claude 저비용 모델. mistral이면 예: "mistral-small-latest"
+effort = "low"             # Claude 전용. 분류 작업은 low로 충분
+max_tokens = 4096
+timeout_sec = 60.0
