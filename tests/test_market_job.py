@@ -213,3 +213,30 @@ async def test_fetch_inputs_pages_candles_and_parses_flows(tmp_path):
     assert len(inp.spy) == 5
     assert inp.flows == [FlowDay(date(2026, 10, 30), 700)]  # 값이 빠진 행은 버림
     assert inp.usdkrw_now == Decimal("1385.5")
+
+
+async def test_prepare_forecast_input_writes_file(tmp_path):
+    from toss_trader.config import AppConfig, Config, PathsConfig
+    from toss_trader.insights.market_job import prepare_forecast_input
+    from toss_trader.models import Candle, CandlePage
+
+    days = [d for d in (date(2025, 1, 1) + timedelta(days=i) for i in range(700)) if d.weekday() < 5 and d < TODAY]
+
+    class FakeClient:
+        async def get_candles(self, symbol, interval, before=None):
+            return CandlePage(candles=[Candle(time=d, open=1, high=1, low=1, close=100 + math.sin(i))
+                                       for i, d in enumerate(days)])
+
+        get_market_indicator_candles = get_candles
+
+    (tmp_path / "events.toml").write_text(
+        'updated = 2026-10-25\n[[event]]\ndate = 2026-11-05\ntype = "FOMC_RESULT"\nblock_new_buy = true\n',
+        encoding="utf-8",
+    )
+    cfg = Config(app=AppConfig(paths=PathsConfig(base_dir=tmp_path)))
+    inp = base_inputs(flows=[FlowDay(d, 1) for d in days])
+    path = await prepare_forecast_input(FakeClient(), inp, cfg, tmp_path, TODAY)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert path.name == "forecast-input-20261103.json"
+    assert data["future_dates"][2] == "2026-11-05"
+    assert data["known_covariates"]["event"][-3] == 1

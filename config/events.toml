@@ -1,0 +1,25 @@
+# 이벤트 일정 (계획서 6.7). 매월 1회 다음 2개월 일정을 공식 발표로 확인해 갱신하고 updated를 바꾼다.
+# updated가 45일 넘게 지나면 V2가 "실패"로 처리되어 신규 매수가 막힌다.
+# date는 한국 시간 기준 날짜다. 옵션 만기일·동시 만기일은 코드가 계산하므로 적지 않아도 된다.
+# type: FOMC_RESULT | BOK_RATE | US_CPI | US_JOBS | OPTION_EXPIRY | QUAD_WITCHING
+
+updated = 2026-10-25
+
+[[event]]
+date = 2026-10-29
+type = "FOMC_RESULT"
+block_new_buy = true
+note = "FOMC 10/27~28(미국) 결과 → 한국 시간 10/29 새벽. 연준 공식 일정으로 확인 필요"
+
+[[event]]
+date = 2026-12-10
+type = "FOMC_RESULT"
+block_new_buy = true
+note = "FOMC 12/8~9(미국) 결과 → 한국 시간 12/10 새벽. 연준 공식 일정으로 확인 필요"
+
+# 한국은행 금융통화위원회 통화정책방향 결정일: 한국은행 공식 일정으로 확인 후 입력한다.
+# [[event]]
+# date = 2026-11-__
+# type = "BOK_RATE"
+# block_new_buy = true
+# note = "금통위 기준금리 결정"

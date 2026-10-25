@@ -53,6 +53,10 @@ exit_below_ma_short = true
 forecast_exit_status = "shadow"
 forecast_exit_consecutive_days = 2
 
+[freshness]             # 분석 결과 유효시간(분). 예측은 risk.toml의 insight_max_age_min(30)
+market_max_age_min = 45   # market_job 14:30 → 15:00 판단
+news_max_age_min = 60     # news_job 14:25 → 15:00 판단
+
 [schedule]
 decision_time = 15:00:00
 approval_deadline = 15:10:00

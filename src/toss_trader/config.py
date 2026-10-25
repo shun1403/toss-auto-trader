@@ -173,6 +173,17 @@ class ExitRules(_Strict):
     forecast_exit_consecutive_days: int = 2
 
 
+class Freshness(_Strict):
+    """분석 결과 유효시간(분). 예측은 risk.insight_max_age_min(30분)을 쓴다.
+
+    계획서 타임라인상 15:00 판단 때 market_job(14:30)은 30분, news_job(14:25)은 35분이 지나 있으므로
+    시장·뉴스에는 여유를 둔다.
+    """
+
+    market_max_age_min: int = 45
+    news_max_age_min: int = 60
+
+
 class Schedule(_Strict):
     decision_time: time = time(15, 0)
     approval_deadline: time = time(15, 10)
@@ -186,6 +197,7 @@ class StrategyConfig(_Strict):
     forecast: ForecastRule = ForecastRule()
     veto: VetoRules = VetoRules()
     exit: ExitRules = ExitRules()
+    freshness: Freshness = Freshness()
     schedule: Schedule = Schedule()
 
 

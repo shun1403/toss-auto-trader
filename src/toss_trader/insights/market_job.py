@@ -301,6 +301,33 @@ async def fetch_inputs(client: Any, ledger: Ledger, today: date, etf_symbol: str
     return MarketInputs(today, etf, kospi, parse_flow_rows(rows), spy, usdkrw_history(ledger, today), fx)
 
 
+PROXY_SYMBOL = "069500"  # KODEX 200 (장기 이력 대리 지표, 매매 대상 아님)
+FORECAST_HISTORY = 1001
+
+
+async def prepare_forecast_input(client: Any, inputs: MarketInputs, config: Any, config_dir: Path, today: date) -> Path:
+    from toss_trader.insights.events import load_events, option_expiry
+    from toss_trader.insights.forecast_input import build_forecast_input, write_forecast_input
+
+    symbol = config.risk.whitelist[0]
+    etf = await fetch_daily_bars(lambda b: client.get_candles(symbol, "1d", before=b), FORECAST_HISTORY)
+    proxy = await fetch_daily_bars(lambda b: client.get_candles(PROXY_SYMBOL, "1d", before=b), FORECAST_HISTORY)
+    kospi = await fetch_daily_bars(
+        lambda b: client.get_market_indicator_candles("KOSPI", "1d", before=b), FORECAST_HISTORY
+    )
+    cal = load_events(config_dir / "events.toml")
+    event_dates = {e.date for e in cal.events if e.block_new_buy}
+    for y, m in {(d.year, d.month) for d in (b.date for b in etf)} | {(today.year, today.month)}:
+        if m in (3, 6, 9, 12):
+            event_dates.add(option_expiry(y, m))
+    payload = build_forecast_input(
+        today=today, symbol=symbol, etf=etf, proxy=proxy, kospi=kospi, flows=inputs.flows,
+        event_dates=event_dates, holidays=set(), horizon=config.strategy.forecast.horizon_days,
+        generated_at=datetime.now(KST),
+    )
+    return write_forecast_input(config.app.paths.insights_dir, payload)
+
+
 async def _main(argv: list[str] | None = None) -> int:
     from toss_trader.config import load_config, load_secrets
     from toss_trader.logsetup import configure_logging
@@ -318,10 +345,15 @@ async def _main(argv: list[str] | None = None) -> int:
     try:
         async with open_runtime(config, secrets) as rt:
             inputs = await fetch_inputs(rt.client, ledger, now.date(), config.risk.whitelist[0], config.strategy)
-        snap = compute_snapshot(inputs, config.strategy, generated_at=datetime.now(KST))
-        path = save_snapshot(snap, ledger, paths.insights_dir)
-        log.info("market_job_done", path=str(path),
-                 passed={k: v.passed for k, v in snap.items.items()})
+            snap = compute_snapshot(inputs, config.strategy, generated_at=datetime.now(KST))
+            path = save_snapshot(snap, ledger, paths.insights_dir)
+            log.info("market_job_done", path=str(path),
+                     passed={k: v.passed for k, v in snap.items.items()})
+            try:  # 예측 입력 실패는 L3만 "실패"로 만들 뿐, 시장 지표 저장에는 영향 없음
+                await prepare_forecast_input(rt.client, inputs, config, Path(args.config_dir), now.date())
+            except Exception as e:
+                ledger.log_event("WARN", "FORECAST_INPUT_FAILED", f"{type(e).__name__}: {e}")
+                log.warning("forecast_input_failed", error=f"{type(e).__name__}: {e}")
         return 0
     except Exception as e:
         ledger.log_event("ERROR", "MARKET_JOB_FAILED", f"{type(e).__name__}: {e}")
