@@ -72,44 +72,48 @@ def _secrets(config: Config):
 # ---------------------------------------------------------------- 명령
 
 
-def cmd_status(config: Config) -> int:
+def status_lines(config: Config, ledger) -> list[str]:
     from toss_trader.execution import OPEN_STATES, IntentState
     from toss_trader.kill_switch import KillSwitch
 
-    ledger = _open(config)
     today = datetime.now(KST).date()
     ks = KillSwitch(ledger, config.app.paths.kill_file)
     mode = effective_mode(config, ledger)
-    print(f"모드: {mode.value}  (설정 파일: {config.app.mode.value}, live_trading={config.app.live_trading}, "
-          f"LIVE_ARMED={config.app.paths.live_armed_file.exists()})")
-    print(f"킬 스위치: {'활성' if ks.kill_active() else '해제'}  중지 상태: {ks.halt_state(today).value} "
-          f"{ledger.get_state('halt_reason') or ''}".rstrip())
-    print(f"전략 현금: {ledger.strategy_cash():,}원  (초기금 {ledger.initial_capital():,}원)")
+    out = [
+        f"모드: {mode.value}  (설정 파일: {config.app.mode.value}, live_trading={config.app.live_trading}, "
+        f"LIVE_ARMED={config.app.paths.live_armed_file.exists()})",
+        f"킬 스위치: {'활성' if ks.kill_active() else '해제'}  중지 상태: {ks.halt_state(today).value} "
+        f"{ledger.get_state('halt_reason') or ''}".rstrip(),
+        f"전략 현금: {ledger.strategy_cash():,}원  (초기금 {ledger.initial_capital():,}원)",
+    ]
     positions = ledger.positions()
-    if positions:
-        for p in positions:
-            print(f"보유: {p.symbol} {p.qty}주 · 매입원가 {p.cost_basis_krw:,}원 · 누적 실현손익 {p.realized_pnl_krw:,}원")
-    else:
-        print("보유: 없음")
-    cur = ledger.conn.execute(
+    for p in positions:
+        out.append(f"보유: {p.symbol} {p.qty}주 · 매입원가 {p.cost_basis_krw:,}원 · 누적 실현손익 {p.realized_pnl_krw:,}원")
+    if not positions:
+        out.append("보유: 없음")
+    rows = ledger.conn.execute(
         f"SELECT intent_id, side, symbol, qty, limit_price, state FROM order_intents WHERE state IN "
         f"({','.join('?' * (len(OPEN_STATES) + 2))}) ORDER BY created_at",
         [s.value for s in OPEN_STATES] + [IntentState.AWAITING_USER.value, IntentState.USER_APPROVED.value],
-    )
-    rows = cur.fetchall()
-    print("미체결/대기: " + ("없음" if not rows else ""))
+    ).fetchall()
+    out.append("미체결/대기: " + ("없음" if not rows else ""))
     for iid, side, sym, qty, price, state in rows:
-        print(f"  {iid[:8]} {side} {sym} {qty}주 @ {price:,} [{state}]")
-    print(f"오늘 확정손익: {ledger.realized_pnl_net_on(today):,}원")
+        out.append(f"  {iid[:8]} {side} {sym} {qty}주 @ {price:,} [{state}]")
+    out.append(f"오늘 확정손익: {ledger.realized_pnl_net_on(today):,}원")
     q = ledger.unclassified_quarantine()
     if q:
-        print("격리된 입금(분류 필요): " + ", ".join(f"#{i} {a:,}원" for i, a in q))
+        out.append("격리된 입금(분류 필요): " + ", ".join(f"#{i} {a:,}원" for i, a in q))
     row = ledger.conn.execute(
         "SELECT decided_at, decision, reason_codes FROM evidence_dossiers WHERE substr(decided_at,1,10)=? "
         "ORDER BY id DESC LIMIT 1", (today.isoformat(),)).fetchone()
-    print(f"오늘 근거 카드: {row[1]} ({row[0][11:16]}) 사유 {json.loads(row[2]) or '-'}" if row else "오늘 근거 카드: 없음")
-    hb = ledger.get_state("heartbeat")
-    print(f"트레이더 하트비트: {hb or '없음'}")
+    out.append(f"오늘 근거 카드: {row[1]} ({row[0][11:16]}) 사유 {json.loads(row[2]) or '-'}" if row
+               else "오늘 근거 카드: 없음")
+    out.append(f"트레이더 하트비트: {ledger.get_state('heartbeat') or '없음'}")
+    return out
+
+
+def cmd_status(config: Config) -> int:
+    print("\n".join(status_lines(config, _open(config))))
     return 0
 
 

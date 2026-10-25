@@ -21,7 +21,8 @@ param(
     [string]$ServiceUser = "trader",
     [string]$NssmPath = "nssm.exe",
     [switch]$SkipService,
-    [switch]$SkipTasks
+    [switch]$SkipTasks,
+    [switch]$WithTelegram   # Task 19: secrets.env에 TELEGRAM_BOT_TOKEN·TELEGRAM_CHAT_ID를 채운 뒤
 )
 
 $ErrorActionPreference = "Stop"
@@ -135,6 +136,9 @@ if (-not $SkipTasks) {
     Register-TraderTask "backup" "run python scripts\backup.py" (Weekly "16:00")
     Register-TraderTask "daily_report" "run python scripts\daily_report.py" (Weekly "16:01")
     Register-TraderTask "notify_agent" "run python -m toss_trader.notify_agent" (New-ScheduledTaskTrigger -AtLogOn) -Interactive
+    if ($WithTelegram) {
+        Register-TraderTask "telegram_bot" "run python -m toss_trader.telegram_bot" (New-ScheduledTaskTrigger -AtStartup)
+    }
 }
 
 # ------------------------------------------------------------------ 5. 전원·업데이트 점검
