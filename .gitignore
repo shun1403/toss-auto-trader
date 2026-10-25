@@ -12,6 +12,7 @@ reports/
 *.sqlite3
 *.sqlite3-*
 *.lock
+!uv.lock
 token.json
 
 # Python
@@ -36,3 +37,6 @@ models/
 Thumbs.db
 .vscode/
 .idea/
+
+# Installer-managed tools (uv, python, nssm)
+tools/
