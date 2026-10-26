@@ -3,7 +3,7 @@
   toss-trader 서비스·예약 작업 등록 (계획서 11절, Task 15-1). 보통은 setup.bat이 이 스크립트를 부른다.
 
 .DESCRIPTION
-  1. 디렉터리·비밀 파일 권한(icacls: 상속 해제, trader·관리자만 읽기)
+  1. trader에 '일괄 작업으로 로그온' 권한 부여, 디렉터리·비밀 파일 권한(icacls: 상속 해제, trader·관리자만 읽기)
   2. NSSM으로 트레이더 서비스 등록(부팅 시 자동 시작, 비정상 종료 시 재시작)
   3. 작업 스케줄러 등록: news_job(08:30·14:25), market_job(14:30), forecast_job(14:40),
      healthcheck·ip_watch(5분), backup·daily_report(16:00), notify_agent·dashboard(로그온 시), (선택) telegram_bot
@@ -48,6 +48,43 @@ if (-not $Credential) {
     $Credential = Get-Credential -UserName "$env:COMPUTERNAME\$ServiceUser" -Message "서비스·예약 작업을 실행할 '$ServiceUser' 계정 암호"
 }
 $password = $Credential.GetNetworkCredential().Password
+
+# 암호로 등록한 예약 작업은 '일괄 작업으로 로그온' 권한이 있어야 실행된다(없으면 0x80070569로 시작조차 안 됨).
+# 서비스 로그온 권한은 NSSM이 주지만 이 권한은 아무도 주지 않으므로 LSA API로 직접 추가한다(기존 보유자는 그대로).
+Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class TossLsaRights {
+    [StructLayout(LayoutKind.Sequential)]
+    struct LSA_UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct LSA_OBJECT_ATTRIBUTES { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+    [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr systemName, ref LSA_OBJECT_ATTRIBUTES attrs, uint access, out IntPtr handle);
+    [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr handle, byte[] sid, LSA_UNICODE_STRING[] rights, uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr handle);
+    [DllImport("advapi32.dll")] static extern int LsaNtStatusToWinError(uint status);
+    public static void Add(byte[] sid, string right) {
+        var attrs = new LSA_OBJECT_ATTRIBUTES();
+        IntPtr handle;
+        uint st = LsaOpenPolicy(IntPtr.Zero, ref attrs, 0x810, out handle);  // POLICY_LOOKUP_NAMES | POLICY_CREATE_ACCOUNT
+        if (st != 0) throw new Win32Exception(LsaNtStatusToWinError(st));
+        var s = new LSA_UNICODE_STRING();
+        s.Buffer = Marshal.StringToHGlobalUni(right);
+        s.Length = (ushort)(right.Length * 2);
+        s.MaximumLength = (ushort)(s.Length + 2);
+        try {
+            st = LsaAddAccountRights(handle, sid, new[] { s }, 1);
+            if (st != 0) throw new Win32Exception(LsaNtStatusToWinError(st));
+        } finally { Marshal.FreeHGlobal(s.Buffer); LsaClose(handle); }
+    }
+}
+"@
+$sid = (Get-LocalUser -Name $ServiceUser).SID
+$sidBytes = New-Object byte[] $sid.BinaryLength
+$sid.GetBinaryForm($sidBytes, 0)
+[TossLsaRights]::Add($sidBytes, "SeBatchLogonRight")
+Write-Host "'$ServiceUser'에 일괄 작업으로 로그온 권한 부여 (예약 작업 실행용)"
 
 # ------------------------------------------------------------------ 2. 디렉터리·권한
 Write-Step "2. 디렉터리와 비밀 파일 권한"
@@ -101,10 +138,13 @@ if (-not $SkipService) {
 }
 
 # ------------------------------------------------------------------ 4. 예약 작업
-function Register-TraderTask([string]$Name, [string]$Arguments, $Trigger, [string]$Exe = $Python, [switch]$Interactive) {
+function Register-TraderTask([string]$Name, [string]$Arguments, $Trigger, [string]$Exe = $Python, [switch]$Interactive,
+                             [switch]$LongRunning) {
     $action = New-ScheduledTaskAction -Execute $Exe -Argument $Arguments -WorkingDirectory $InstallDir
+    # 배터리 전원이어도 실행(기본값은 건너뜀), 상시 실행 작업(대시보드·알림·텔레그램)은 시간 제한 없음
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes ($(if ($Interactive) { 0 } else { 30 })))
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes ($(if ($Interactive -or $LongRunning) { 0 } else { 30 })))
     if ($Interactive) {
         $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive
         Register-ScheduledTask -TaskName $Name -TaskPath "\toss-trader\" -Action $action -Trigger $Trigger -Settings $settings `
@@ -137,7 +177,7 @@ if (-not $SkipTasks) {
     Register-TraderTask "notify_agent" "-m toss_trader.notify_agent" (New-ScheduledTaskTrigger -AtLogOn) -Exe $Pythonw -Interactive
     Register-TraderTask "dashboard" "-m toss_trader.control dashboard --no-browser" (New-ScheduledTaskTrigger -AtLogOn) -Exe $Pythonw -Interactive
     if ($WithTelegram) {
-        Register-TraderTask "telegram_bot" "-m toss_trader.telegram_bot" (New-ScheduledTaskTrigger -AtStartup)
+        Register-TraderTask "telegram_bot" "-m toss_trader.telegram_bot" (New-ScheduledTaskTrigger -AtStartup) -LongRunning
     }
 }
 
