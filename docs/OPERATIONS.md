@@ -9,8 +9,8 @@
 | 08:00 | 트레이더: 대사 | `status`의 중지 상태 NONE |
 | 08:30 | news_job (오전) | `logs\news_job.log` |
 | 09:10 | 거래 시간창 시작, 장중 손절 감시 | |
-| 09:20~15:20 | news_job·market_job 30분마다 | `state\insights\` 파일이 30분 안쪽으로 갱신 |
-| 판단 시각마다 (기본 10:00·11:00·13:00·14:00·15:00) | 7분 전 앞 판단의 미체결 매수 취소 → 5분 전 대사 → 근거 카드 → 위험 게이트 → (approve) 승인 요청(10분 유효) | 토스트 알림 |
+| 09:00~15:00 | news_job·market_job 30분마다 | `state\insights\` 파일이 30분 안쪽으로 갱신 |
+| 09:15~15:00 15분마다 (판단 시각) | 7분 전 앞 판단의 미체결 매수 취소 → 5분 전 대사 → 근거 카드 → 위험 게이트 → (approve) 승인 요청(10분 유효) | 토스트 알림 |
 | 14:40 | forecast_job | |
 | 15:10 | 마지막 승인 마감(이후 자동 거절) | |
 | 15:15 | 미체결 매수 전부 취소 | |
@@ -18,9 +18,9 @@
 | 16:00 | 백업, 일일 리포트 | `reports\daily\YYYYMMDD.md` |
 | 16:10 | Claude 정기 점검 (8절) | |
 
-- 판단 시각은 `config\strategy.toml`의 `[schedule] decision_times`로 바꾼다(간격 15분 이상). 앞 판단에서 주문이 체결되지
+- 판단 시각은 `config\strategy.toml`의 `[schedule]`에서 바꾼다(`decision_every_min`·`first_decision`·`last_decision`, 또는 `decision_times`로 직접 지정. 간격 15분 이상). 앞 판단에서 주문이 체결되지
   않았거나, 승인을 놓쳤거나, 위험 게이트에 막혀도 **같은 날 다음 판단 시각에 다시 판단**한다. 하루 주문 수는
-  `risk.toml`의 `max_orders_per_day`(기본 6)로 제한된다.
+  `risk.toml`의 `max_orders_per_day`(기본 20)로 제한된다.
 - 백테스트는 일봉이라 하루 1회(종가) 판단으로 근사한다. 장중 여러 번 판단의 효과는 페이퍼 운영으로 확인한다.
 
 ## 2. 시작·중지·긴급중지

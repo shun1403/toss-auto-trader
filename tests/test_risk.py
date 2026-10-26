@@ -165,7 +165,7 @@ REJECT_CASES = [
     # ⑮ 미체결·반대 방향·일일 주문 수·분당 시도
     ("open_buy", buy_req(), dict(open_orders=[("496080", "BUY")]), Reject.OPEN_BUY_ORDERS),
     ("opposite", buy_req(), dict(open_orders=[("496080", "SELL")]), Reject.OPPOSITE_PENDING),
-    ("orders_today", buy_req(), dict(orders_today=6), Reject.MAX_ORDERS_PER_DAY),
+    ("orders_today", buy_req(), dict(orders_today=20), Reject.MAX_ORDERS_PER_DAY),
     ("attempts_per_min", buy_req(), dict(order_attempts_last_minute=3), Reject.ORDER_RATE),
     # ⑯ 근거 카드
     ("no_dossier", buy_req(), dict(dossier=None), Reject.DOSSIER),

@@ -44,7 +44,7 @@ class RiskConfig(_Strict):
     daily_realized_loss_limit_krw: int = 2_000
     max_drawdown_krw: int = 5_000
     max_open_buy_orders: int = 1
-    max_orders_per_day: int = 6
+    max_orders_per_day: int = 20  # 15분마다 판단하면 미체결 매수를 다시 내는 만큼 늘어난다
     allowed_order_types: list[str] = Field(default_factory=lambda: ["LIMIT"])
     allowed_security_types: list[str] = Field(default_factory=lambda: ["ETF"])
     allowed_leverage_factor: list[Decimal | None] = Field(default_factory=lambda: [None, Decimal("1.0")])
@@ -216,18 +216,27 @@ class Sizing(_Strict):
 
 
 class Schedule(_Strict):
-    """하루 판단 시각들. `decision_times = []`이면 `decision_time` 한 번만 판단한다."""
+    """하루 판단 시각들.
+
+    우선순위: `decision_times`(직접 지정) → `decision_every_min`(first~last 사이 일정 간격) → `decision_time` 한 번.
+    기본은 09:15부터 15:00까지 15분마다(장 시작 직후 09:00~09:10 급변 구간과 15:20 이후 동시호가는 피한다).
+    """
 
     decision_time: time = time(15, 0)
-    decision_times: list[time] = Field(
-        default_factory=lambda: [time(10, 0), time(11, 0), time(13, 0), time(14, 0), time(15, 0)]
-    )
+    decision_times: list[time] = Field(default_factory=list)
+    decision_every_min: int = 15  # 0이면 간격 판단 끔
+    first_decision: time = time(9, 15)
+    last_decision: time = time(15, 0)
     approval_window_min: int = 10  # 판단마다 승인 대기 시간(분). approval_deadline을 넘지 않는다
     approval_deadline: time = time(15, 10)  # 하루 마지막 승인 마감
     cancel_open_orders_time: time = time(15, 15)
 
     @model_validator(mode="after")
     def _check(self) -> Schedule:
+        if self.decision_every_min and not 15 <= self.decision_every_min <= 120:
+            raise ValueError("decision_every_min은 0(끔) 또는 15~120분")
+        if self.first_decision > self.last_decision:
+            raise ValueError("first_decision이 last_decision보다 늦다")
         cycles = self.cycles()
         if len(set(cycles)) != len(cycles):
             raise ValueError("decision_times에 같은 시각이 두 번 있다")
@@ -235,13 +244,20 @@ class Schedule(_Strict):
             raise ValueError("approval_window_min은 1~60분")
         if cycles[-1] > self.approval_deadline or self.approval_deadline >= self.cancel_open_orders_time:
             raise ValueError("판단 시각 ≤ approval_deadline < cancel_open_orders_time 이어야 한다")
+        if cycles[0] < time(9, 10):
+            raise ValueError("첫 판단은 09:10 이후(거래 시간창 시작)")
         for a, b in zip(cycles, cycles[1:]):
             if _minutes(b) - _minutes(a) < 15:
                 raise ValueError(f"판단 간격은 15분 이상: {a:%H:%M} → {b:%H:%M}")
         return self
 
     def cycles(self) -> list[time]:
-        return sorted(self.decision_times) if self.decision_times else [self.decision_time]
+        if self.decision_times:
+            return sorted(self.decision_times)
+        if self.decision_every_min:
+            start, end = _minutes(self.first_decision), _minutes(self.last_decision)
+            return [time(m // 60, m % 60) for m in range(start, end + 1, self.decision_every_min)]
+        return [self.decision_time]
 
     def approval_deadline_for(self, created: datetime) -> datetime:
         """그 판단에서 나온 승인 요청의 마감: 요청 + approval_window_min, 단 하루 마감을 넘지 않는다."""

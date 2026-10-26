@@ -87,12 +87,12 @@ def write_insights(insights, day, *, news=True, market=True, forecast=True, at=N
 
 
 class World:
-    def __init__(self, tmp_path, mode=Mode.PAPER, live_trading=False, decision_times=None, start=None):
+    def __init__(self, tmp_path, mode=Mode.PAPER, live_trading=False, decision_times=None, start=None, schedule=None):
         self.tmp = tmp_path
         cfg_dir = tmp_path / "config"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "events.toml").write_text("updated = 2026-10-25\n", encoding="utf-8")
-        strategy = StrategyConfig(schedule=Schedule(decision_times=decision_times or [], decision_time=time(15, 0)))
+        strategy = StrategyConfig(schedule=schedule or Schedule(decision_times=decision_times or [], decision_every_min=0))
         self.config = Config(app=AppConfig(mode=mode, live_trading=live_trading, paths=PathsConfig(base_dir=tmp_path)),
                              strategy=strategy)
         self.clock = Clock()
@@ -421,3 +421,19 @@ async def test_restart_mid_day_skips_past_cycles_only(tmp_path):
     write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 12, 50, tzinfo=KST))
     await w.tick_at(13, 0, 1)
     assert w.ledger.conn.execute("SELECT COUNT(*) FROM evidence_dossiers").fetchone()[0] == 1
+
+
+async def test_default_schedule_decides_every_15_minutes_from_open(tmp_path):
+    w = World(tmp_path, schedule=Schedule(), start=(9, 0))
+    names = {j.name: j.at for j in w.app.jobs}
+    assert names["prepare_0915"] == time(9, 8) and names["reconcile_0915"] == time(9, 10)
+    assert names["decision_1500"] == time(15, 0) and "decision_1445" in names
+    await w.app.startup()
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 9, 0, tzinfo=KST))
+    await w.tick_at(9, 15, 1)
+    [intent] = w.intents()
+    assert intent["state"] == IntentState.ACCEPTED
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 9, 25, tzinfo=KST))
+    await w.tick_at(9, 23)  # 다음 판단(09:30) 7분 전 → 미체결 매수 취소
+    await w.tick_at(9, 30, 1)
+    assert len(w.intents()) == 2
