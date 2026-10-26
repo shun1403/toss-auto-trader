@@ -86,17 +86,35 @@ async def test_orderbook_updates_and_ignores_older(clock):
 
 
 def test_parse_ws_message_routes_channels():
-    trade = parse_ws_message({"channel": "trade:kr", "data": {"symbol": "496080", "price": "26105",
-                                                             "tradedAt": "2026-11-03T14:59:59+09:00"}})
+    # asyncapi.json 예시 형식: 종목코드·accountSeq는 topic 끝에만 있다
+    trade = parse_ws_message({"type": "message", "topic": "trade:kr:496080", "data": {
+        "price": "26105", "volume": "3", "timestamp": "2026-11-03T14:59:59.000+09:00", "currency": "KRW"}})
     assert trade.kind == "trade" and trade.symbol == "496080" and trade.price == 26_105
     assert trade.at.tzinfo is not None
-    ob = parse_ws_message({"channel": "orderbook:kr", "data": {"symbol": "496080",
-                                                              "asks": [{"price": 26110, "quantity": 1}],
-                                                              "bids": [{"price": 26105, "quantity": 2}]}})
-    assert ob.kind == "orderbook" and ob.best_ask == 26_110 and ob.best_bid == 26_105
-    order = parse_ws_message({"channel": "personal:order", "data": {"orderId": "o1", "status": "FILLED"}})
-    assert order.kind == "order" and order.payload["orderId"] == "o1"
-    assert parse_ws_message({"channel": "weird"}).kind == "unknown"
+    ob = parse_ws_message({"type": "message", "topic": "orderbook:kr:496080", "data": {
+        "timestamp": "2026-11-03T14:59:59.000+09:00", "currency": "KRW",
+        "asks": [{"price": "26110", "volume": "1"}], "bids": [{"price": "26105", "volume": "2"}]}})
+    assert ob.kind == "orderbook" and ob.symbol == "496080" and ob.best_ask == 26_110 and ob.best_bid == 26_105
+    order = parse_ws_message({"type": "message", "topic": "personal:order:17", "data": {
+        "event": "FILL", "accountSeq": "17", "order": {"orderId": "o1", "status": "FILLED"}}})
+    assert order.kind == "order" and order.payload == {"orderId": "o1", "status": "FILLED"}
+    assert parse_ws_message({"type": "message", "topic": "weird:x:1", "data": {}}).kind == "unknown"
+    assert parse_ws_message({"type": "subscriptions", "subscribed": [], "rejected": []}).kind == "unknown"
+
+
+def test_ws_order_event_validates_as_order():
+    from toss_trader.models import Order
+
+    # 미체결 주문: execution.commission·tax가 null (filledAt 없음)
+    ev = parse_ws_message({"type": "message", "topic": "personal:order:17", "data": {
+        "event": "PENDING", "accountSeq": "17", "order": {
+            "orderId": "o1", "symbol": "496080", "side": "BUY", "orderType": "LIMIT", "timeInForce": "DAY",
+            "status": "PENDING", "price": "26100", "quantity": "3", "orderAmount": None, "currency": "KRW",
+            "orderedAt": "2026-11-03T15:00:01.000+09:00", "canceledAt": None, "execution": {
+                "filledQuantity": "0", "averageFilledPrice": None, "filledAmount": None, "commission": None,
+                "tax": None, "settlementDate": None}}}})
+    o = Order.model_validate(ev.payload)
+    assert (o.order_id, o.quantity, o.price, o.execution.filled_quantity, o.execution.commission) == ("o1", 3, 26_100, 0, 0)
 
 
 async def test_dispatcher_routes_and_survives_bad_messages(clock):
@@ -112,9 +130,10 @@ async def test_dispatcher_routes_and_survives_bad_messages(clock):
 
     q = asyncio.Queue()
     for m in [
-        {"channel": "trade:kr", "data": {"symbol": "496080", "price": "oops"}},  # 잘못된 값
-        {"channel": "trade:kr", "data": {"symbol": "496080", "price": 26105, "tradedAt": clock().isoformat()}},
-        {"channel": "personal:order", "data": {"orderId": "o1", "status": "PENDING"}},
+        {"type": "message", "topic": "trade:kr:496080", "data": {"price": "oops"}},  # 잘못된 값
+        {"type": "message", "topic": "trade:kr:496080", "data": {"price": "26105", "timestamp": clock().isoformat()}},
+        {"type": "message", "topic": "personal:order:17", "data": {
+            "event": "PENDING", "accountSeq": "17", "order": {"orderId": "o1", "status": "PENDING"}}},
     ]:
         q.put_nowait(m)
     task = asyncio.create_task(dispatch_forever(q, cache, on_order))

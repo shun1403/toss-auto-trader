@@ -14,7 +14,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from toss_trader.logsetup import get_logger
-from toss_trader.models import Orderbook, Price
+from toss_trader.models import Orderbook, Price, _krw
 
 log = get_logger(__name__)
 KST = ZoneInfo("Asia/Seoul")
@@ -59,26 +59,19 @@ def _parse_time(v: Any) -> datetime | None:
 
 
 def parse_ws_message(msg: dict[str, Any]) -> WsEvent:
-    channel = str(msg.get("channel") or msg.get("type") or "")
-    data = msg.get("data") if isinstance(msg.get("data"), dict) else msg
-    if channel.startswith("trade"):
-        return WsEvent(
-            kind="trade",
-            symbol=data.get("symbol"),
-            price=int(str(data.get("price"))),
-            at=_parse_time(data.get("tradedAt") or data.get("timestamp") or data.get("time")),
-        )
-    if channel.startswith("orderbook"):
+    """`{"type":"message","topic":"trade:kr:496080","data":{...}}`. 종목코드(주문은 accountSeq)는 topic 끝에만 있다."""
+    if msg.get("type") != "message":
+        return WsEvent(kind="unknown", payload=msg)
+    channel, _, code = str(msg.get("topic") or "").rpartition(":")
+    data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+    if channel.startswith("trade:"):
+        return WsEvent(kind="trade", symbol=code, price=_krw(data.get("price")), at=_parse_time(data.get("timestamp")))
+    if channel.startswith("orderbook:"):
         ob = Orderbook.model_validate(data)
-        return WsEvent(
-            kind="orderbook",
-            symbol=ob.symbol,
-            best_ask=ob.best_ask,
-            best_bid=ob.best_bid,
-            at=_parse_time(data.get("timestamp") or data.get("time")),
-        )
-    if channel.startswith("personal:order") or channel == "order":
-        return WsEvent(kind="order", payload=data)
+        return WsEvent(kind="orderbook", symbol=code, best_ask=ob.best_ask, best_bid=ob.best_bid,
+                       at=_parse_time(data.get("timestamp")))
+    if channel == "personal:order" and isinstance(data.get("order"), dict):
+        return WsEvent(kind="order", payload=data["order"])  # REST 주문 상세와 같은 모양
     return WsEvent(kind="unknown", payload=msg)
 
 

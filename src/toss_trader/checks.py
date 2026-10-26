@@ -94,8 +94,8 @@ async def run_check(
         report.market_open_today = next((d.is_open for d in days if d.date == today), None)
         if report.market_open_today is None:
             report.errors.append("장 운영 정보에 오늘 날짜가 없음")
-    except ApiError as e:
-        report.errors.append(f"장 운영 정보: {e}")
+    except (ApiError, ValueError, KeyError, TypeError) as e:  # 응답 형식이 달라도 나머지 점검은 계속한다
+        report.errors.append(f"장 운영 정보: {type(e).__name__}: {e}")
 
     prices: dict[str, int] = {}
     traded: dict[str, int | None] = {}

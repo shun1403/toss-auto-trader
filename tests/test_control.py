@@ -9,6 +9,7 @@ import httpx
 import pytest
 import respx
 
+from test_check import kr_day
 from toss_trader.control import main
 from toss_trader.ledger import Ledger
 
@@ -163,8 +164,9 @@ async def test_path_check_places_far_limit_and_cancels(cfg, capsys):
         mock.get(f"{BASE}/api/v1/stocks/496080/warnings").mock(return_value=httpx.Response(200, json={"result": []}))
         mock.get(f"{BASE}/api/v1/commissions").mock(return_value=httpx.Response(200, json={"result": {
             "commissionRate": "0.00015"}}))
-        mock.get(f"{BASE}/api/v1/market-calendar/KR").mock(return_value=httpx.Response(200, json={"result": [
-            {"date": "2026-11-03", "isOpen": True}]}))
+        mock.get(f"{BASE}/api/v1/market-calendar/KR").mock(return_value=httpx.Response(200, json={"result": {
+            "previousBusinessDay": kr_day("2026-11-02"), "today": kr_day("2026-11-03"),
+            "nextBusinessDay": kr_day("2026-11-04")}}))
         mock.get(f"{BASE}/api/v1/buying-power").mock(return_value=httpx.Response(200, json={"result": {
             "cashBuyingPower": 100000}}))
         mock.get(f"{BASE}/api/v1/holdings").mock(return_value=httpx.Response(200, json={"result": []}))
@@ -179,7 +181,7 @@ async def test_path_check_places_far_limit_and_cancels(cfg, capsys):
     assert code == 0, out
     import json as _j
     body = _j.loads(place.calls[0].request.content)
-    assert body["quantity"] == 1 and body["price"] == 18_275  # 하한가를 호가 단위로 올림
+    assert body["quantity"] == "1" and body["price"] == "18275"  # 하한가를 호가 단위로 올림
     assert "취소 후 상태: CANCELED" in out and "대사: OK" in out
 
 

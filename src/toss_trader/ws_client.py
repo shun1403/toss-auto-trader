@@ -4,10 +4,11 @@
 - 60초마다 PING을 보낸다(180초 무송신 시 서버가 끊음).
 - 수신 루프는 큐에 넣기만 한다(2초 넘게 막히면 서버가 끊음). 주문 이벤트가 버려지지 않게 큐는 무제한이다.
 - 끊기면 지수 백오프로 재연결하고, 재연결 후 `on_reconnect`(REST 주문 재동기화)를 호출한다.
-- `server-shutdown` 제어 메시지를 받으면 즉시 재연결한다.
+- `{"type":"error","error":{"code":"server-shutdown"}}`을 받으면 즉시 재연결한다.
 - 계정당 동시 연결은 2개뿐이므로 트레이더 프로세스만 이 클라이언트를 연다.
 
-메시지·구독 형식은 계획서 기준 추정값이다. 운영 PC의 `spec/asyncapi.json`과 대조해 보정한다.
+형식은 `spec/asyncapi.json` 기준: 구독 원소 `{"type": "trade:kr", "codes": [...]}`, 수신 프레임은 top-level
+`type`(subscriptions·message·error·pong)으로 구분하고 데이터는 `{"type":"message","topic":"trade:kr:496080","data":{...}}`.
 """
 
 from __future__ import annotations
@@ -30,13 +31,13 @@ PONG_MESSAGES = {"PONG", '{"type":"PONG"}'}
 CONTROL_SHUTDOWN = "server-shutdown"
 
 
-def build_subscriptions(symbols: list[str], account_seq: int | None) -> list[dict[str, str]]:
-    subs: list[dict[str, str]] = []
-    for s in symbols:
-        subs.append({"channel": "trade:kr", "symbol": s})
-        subs.append({"channel": "orderbook:kr", "symbol": s})
+def build_subscriptions(symbols: list[str], account_seq: int | None) -> list[dict[str, Any]]:
+    subs: list[dict[str, Any]] = []
+    if symbols:  # codes는 비어 있으면 안 된다
+        subs.append({"type": "trade:kr", "codes": list(symbols)})
+        subs.append({"type": "orderbook:kr", "codes": list(symbols)})
     if account_seq is not None:
-        subs.append({"channel": "personal:order", "accountSeq": str(account_seq)})
+        subs.append({"type": "personal:order", "codes": [str(account_seq)]})
     return subs
 
 
@@ -46,7 +47,7 @@ class WsClient:
         url: str,
         *,
         token_provider: Callable[[], Awaitable[str]],
-        subscriptions: list[dict[str, str]],
+        subscriptions: list[dict[str, Any]],
         on_reconnect: Callable[[], Awaitable[None]] | None = None,
         on_forbidden: Callable[[str], Any] | None = None,
         ping_interval: float = 60.0,
@@ -146,9 +147,19 @@ class WsClient:
         if not isinstance(msg, dict):
             self.invalid_messages += 1
             return False
-        if msg.get("type") == CONTROL_SHUTDOWN or msg.get("event") == CONTROL_SHUTDOWN:
-            return True
-        if msg.get("type") in ("PONG", "pong"):
+        kind = msg.get("type")
+        if kind in ("PONG", "pong"):
+            return False
+        if kind == "error":
+            err = msg.get("error") if isinstance(msg.get("error"), dict) else {}
+            if err.get("code") == CONTROL_SHUTDOWN:
+                return True
+            log.error("ws_error", code=err.get("code"), message=err.get("message"))
+            return False
+        if kind == "subscriptions":
+            if msg.get("rejected"):
+                log.error("ws_subscription_rejected", rejected=msg["rejected"])
+            log.info("ws_subscribed", subscribed=msg.get("subscribed"))
             return False
         self.queue.put_nowait(msg)
         return False

@@ -85,7 +85,7 @@ async def test_payload_snapshot_and_headers(client, base_url, tmp_path):
     req = route.calls[0].request
     assert json.loads(req.content) == {
         "clientOrderId": "t261103-abcdef12-1", "symbol": "496080", "side": "BUY", "orderType": "LIMIT",
-        "quantity": 2, "price": 26105, "timeInForce": "DAY",
+        "quantity": "2", "price": "26105", "timeInForce": "DAY",  # 스펙: decimal 문자열
     }
     assert req.headers["x-tossinvest-account"] == "17"
 

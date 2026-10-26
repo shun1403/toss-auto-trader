@@ -67,7 +67,8 @@ class LiveOrderAdapter:
         validate_payload(payload)
         log.warning("live_order_send", client_order_id=payload["clientOrderId"], side=payload["side"],
                     symbol=payload["symbol"], qty=payload["quantity"], price=payload["price"])
-        data = await self._client.request("POST", "/api/v1/orders", json=payload, account=True, retry=False)
+        body = {**payload, "quantity": str(payload["quantity"]), "price": str(payload["price"])}  # 스펙: decimal 문자열
+        data = await self._client.request("POST", "/api/v1/orders", json=body, account=True, retry=False)
         return OrderAck.model_validate(data)
 
     async def cancel_order(self, order_id: str) -> OrderAck:

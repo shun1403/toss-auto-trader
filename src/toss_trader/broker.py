@@ -380,15 +380,20 @@ class TossClient:
         return TypeAdapter(list[Holding]).validate_python(_as_list(data, "holdings", "items"))
 
     async def get_buying_power(self) -> BuyingPower:
-        return BuyingPower.model_validate(await self.request("GET", "/api/v1/buying-power", account=True))
+        data = await self.request("GET", "/api/v1/buying-power", params={"currency": "KRW"}, account=True)
+        return BuyingPower.model_validate(data)
 
     async def get_sellable_quantity(self, symbol: str) -> SellableQuantity:
         data = await self.request("GET", "/api/v1/sellable-quantity", params={"symbol": symbol}, account=True)
         return SellableQuantity.model_validate(data)
 
-    async def get_commissions(self, symbol: str | None = None) -> Commission:
-        data = await self.request("GET", "/api/v1/commissions", params={"symbol": symbol}, account=True)
-        return Commission.model_validate(data)
+    async def get_commissions(self) -> Commission:
+        """국내 주식 수수료율. 응답은 시장별 목록 [{marketCountry, commissionRate, ...}]."""
+        data = await self.request("GET", "/api/v1/commissions", account=True)
+        kr = next((c for c in _as_list(data) if isinstance(c, dict) and c.get("marketCountry") == "KR"), None)
+        if kr is None:
+            raise ApiError(404, "not-found", "국내(KR) 수수료 정보 없음")
+        return Commission.model_validate(kr)
 
     # ------------------------------------------------------------ 시세
 
@@ -456,14 +461,15 @@ class TossClient:
     async def get_market_investor_trading(self, symbol: str = "KOSPI", **params: Any) -> Any:
         return await self.request("GET", f"/api/v1/market-indicators/{symbol}/investor-trading", params=params)
 
-    async def get_exchange_rate(self, pair: str = "USD/KRW") -> ExchangeRate:
-        data = await self.request("GET", "/api/v1/exchange-rate", params={"currencyPair": pair})
-        items = _as_list(data, "rates", "items")
-        return ExchangeRate.model_validate(items[0] if items else data)
+    async def get_exchange_rate(self, base: str = "USD", quote: str = "KRW") -> ExchangeRate:
+        data = await self.request("GET", "/api/v1/exchange-rate", params={"baseCurrency": base, "quoteCurrency": quote})
+        return ExchangeRate.model_validate(data)
 
     async def get_market_calendar(self, market: str = "KR", **params: Any) -> list[MarketDay]:
+        """전일·당일·익일 영업일 3일치 ({previousBusinessDay, today, nextBusinessDay})."""
         data = await self.request("GET", f"/api/v1/market-calendar/{market}", params=params)
-        return TypeAdapter(list[MarketDay]).validate_python(_as_list(data, "days", "items", "calendar"))
+        return [MarketDay.from_kr_day(data[k]) for k in ("previousBusinessDay", "today", "nextBusinessDay")
+                if (data or {}).get(k)]
 
     # ------------------------------------------------------------ 주문 조회 (생성·취소는 Task 12)
 

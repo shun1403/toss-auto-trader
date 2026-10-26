@@ -200,18 +200,32 @@ async def test_fetch_inputs_pages_candles_and_parses_flows(tmp_path):
         async def get_market_indicator_candles(self, symbol, interval, before=None):
             return page_for(400, before)
 
-        async def get_market_investor_trading(self, symbol, **kw):
-            return [{"date": "2026-10-30", "foreignNetBuyAmount": "1000", "institutionNetBuyAmount": "-300"},
-                    {"date": "2026-10-31", "foreignNetBuyAmount": "5", "institutionNetBuyAmount": None}]
+        flow_calls: list = []
 
-        async def get_exchange_rate(self, pair):
+        async def get_market_investor_trading(self, symbol, **kw):
+            # 스펙 형식: 최신순 records, count 최대 100, nextUntil로 과거 페이지
+            self.flow_calls.append(kw)
+            assert kw["count"] <= 100
+            if kw.get("until") is None:
+                return {"nextUntil": "2026-10-29", "records": [
+                    {"date": "2026-10-31", "foreigner": {"buyAmount": "5", "sellAmount": "0"}, "institution": None},
+                    {"date": "2026-10-30", "foreigner": {"buyAmount": "1500", "sellAmount": "500"},
+                     "institution": {"buyAmount": "100", "sellAmount": "400"}}]}
+            return {"nextUntil": None, "records": [
+                {"date": "2026-10-29", "foreigner": {"buyAmount": "10", "sellAmount": "0"},
+                 "institution": {"buyAmount": "0", "sellAmount": "20"}}]}
+
+        async def get_exchange_rate(self):
             return ExchangeRate(rate="1385.5")
 
     ledger = Ledger.open(tmp_path / "db.sqlite3")
-    inp = await fetch_inputs(FakeClient(), ledger, TODAY, "496080", CFG)
+    client = FakeClient()
+    inp = await fetch_inputs(client, ledger, TODAY, "496080", CFG)
     assert len(inp.etf) == 280 and inp.etf[-1].close == Decimal(499)
     assert len(inp.spy) == 5
-    assert inp.flows == [FlowDay(date(2026, 10, 30), 700)]  # 값이 빠진 행은 버림
+    # 값이 빠진 행은 버리고, 순매수 = (외국인 매수-매도) + (기관 매수-매도)
+    assert inp.flows == [FlowDay(date(2026, 10, 29), -10), FlowDay(date(2026, 10, 30), 700)]
+    assert [c.get("until") for c in client.flow_calls] == [None, "2026-10-29"]
     assert inp.usdkrw_now == Decimal("1385.5")
 
 

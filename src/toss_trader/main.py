@@ -530,11 +530,15 @@ async def run_service(config: Config, config_dir: Path, mode_arg: str | None) ->
         async def trade_tap() -> None:
             while True:
                 msg = await tap.get()
-                ev = parse_ws_message(msg)
-                if ev.kind == "trade" and ev.symbol and ev.price is not None:
-                    if paper is not None:
-                        paper.on_trade(ev.symbol, ev.price, int((msg.get("data") or {}).get("volume") or 1))
-                    await app.on_trade(ev.symbol, ev.price, ev.at or datetime.now(KST))
+                try:  # 잘못된 프레임 하나로 이 작업이 죽으면 시세·주문 이벤트가 모두 멈춘다
+                    ev = parse_ws_message(msg)
+                    if ev.kind == "trade" and ev.symbol and ev.price is not None:
+                        if paper is not None:
+                            volume = (msg.get("data") or {}).get("volume") or 1
+                            paper.on_trade(ev.symbol, ev.price, int(Decimal(str(volume))))
+                        await app.on_trade(ev.symbol, ev.price, ev.at or datetime.now(KST))
+                except Exception as e:
+                    log.warning("ws_trade_tap_error", error=f"{type(e).__name__}: {e}")
                 await main_q.put(msg)
 
         tap, main_q = ws.queue, asyncio.Queue()

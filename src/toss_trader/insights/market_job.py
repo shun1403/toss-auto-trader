@@ -263,27 +263,46 @@ async def fetch_daily_bars(fetch_page, count: int) -> list[DailyBar]:
         for c in page.candles:
             d = c.time.date() if isinstance(c.time, datetime) else c.time
             out[d] = DailyBar(d, Decimal(c.close))
-        if not page.next_before or not page.candles:
+        if not page.next_before or not page.candles or page.next_before == before:
             break
         before = page.next_before
     return sorted(out.values(), key=lambda b: b.date)[-count:]
 
 
-_FOREIGN_KEYS = ("foreignNetBuyAmount", "foreignerNetBuyAmount", "foreignNetAmount", "foreign")
-_INST_KEYS = ("institutionNetBuyAmount", "institutionalNetBuyAmount", "institutionNetAmount", "institution")
+FLOW_PAGE = 100  # investor-trading count 최대값
+
+
+def _net(side: Any) -> Decimal | None:
+    if not isinstance(side, dict) or side.get("buyAmount") is None or side.get("sellAmount") is None:
+        return None
+    return Decimal(str(side["buyAmount"])) - Decimal(str(side["sellAmount"]))
 
 
 def parse_flow_rows(rows: list[dict[str, Any]]) -> list[FlowDay]:
+    """records[{date, foreigner:{buyAmount, sellAmount}, institution:{...}}] → 외국인+기관 순매수."""
     out = []
     for r in rows:
-        d = r.get("date") or r.get("tradeDate") or r.get("time")
-        foreign = next((r[k] for k in _FOREIGN_KEYS if r.get(k) is not None), None)
-        inst = next((r[k] for k in _INST_KEYS if r.get(k) is not None), None)
-        if d is None or foreign is None or inst is None:
+        foreign, inst = _net(r.get("foreigner")), _net(r.get("institution"))
+        if r.get("date") is None or foreign is None or inst is None:
             continue
-        day = date.fromisoformat(str(d)[:10])
-        out.append(FlowDay(day, int(Decimal(str(foreign)) + Decimal(str(inst)))))
+        out.append(FlowDay(date.fromisoformat(str(r["date"])[:10]), int(foreign + inst)))
     return sorted(out, key=lambda f: f.date)
+
+
+async def fetch_flows(fetch_page, count: int) -> list[FlowDay]:
+    """`fetch_page(until) -> {records, nextUntil}`를 nextUntil로 페이징해 수급 `count`일을 모은다."""
+    out: dict[date, FlowDay] = {}
+    until = None
+    while len(out) < count:
+        page = await fetch_page(until) or {}
+        rows = page.get("records") or []
+        for f in parse_flow_rows(rows):
+            out[f.date] = f
+        nxt = page.get("nextUntil")
+        if not nxt or not rows or nxt == until:
+            break
+        until = nxt
+    return sorted(out.values(), key=lambda f: f.date)[-count:]
 
 
 async def fetch_inputs(client: Any, ledger: Ledger, today: date, etf_symbol: str, cfg: StrategyConfig) -> MarketInputs:
@@ -291,14 +310,14 @@ async def fetch_inputs(client: Any, ledger: Ledger, today: date, etf_symbol: str
     etf = await fetch_daily_bars(lambda b: client.get_candles(etf_symbol, "1d", before=b), lookback)
     kospi = await fetch_daily_bars(lambda b: client.get_market_indicator_candles("KOSPI", "1d", before=b), lookback)
     spy = await fetch_daily_bars(lambda b: client.get_candles(cfg.market.overseas.symbol, "1d", before=b), 5)
-    raw = await client.get_market_investor_trading("KOSPI", interval="1d", count=lookback)
-    rows = raw if isinstance(raw, list) else (raw or {}).get("items") or (raw or {}).get("data") or []
+    flows = await fetch_flows(
+        lambda u: client.get_market_investor_trading("KOSPI", interval="1d", count=FLOW_PAGE, until=u), lookback)
     try:
-        fx = (await client.get_exchange_rate("USD/KRW")).rate
+        fx = (await client.get_exchange_rate()).rate
     except Exception as e:  # 환율은 shadow라 실패해도 나머지는 계속
         log.warning("fx_fetch_failed", error=type(e).__name__)
         fx = None
-    return MarketInputs(today, etf, kospi, parse_flow_rows(rows), spy, usdkrw_history(ledger, today), fx)
+    return MarketInputs(today, etf, kospi, flows, spy, usdkrw_history(ledger, today), fx)
 
 
 PROXY_SYMBOL = "069500"  # KODEX 200 (장기 이력 대리 지표, 매매 대상 아님)

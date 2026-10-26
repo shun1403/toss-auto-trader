@@ -57,8 +57,19 @@ def _mock_api(mock, base_url, *, security_type="ETF", leverage=None, warnings=()
         }})
     )
     mock.get(f"{base_url}/api/v1/market-calendar/KR").mock(
-        return_value=httpx.Response(200, json={"result": [{"date": "2026-11-02", "isOpen": is_open}]})
+        return_value=httpx.Response(200, json={"result": {
+            "previousBusinessDay": kr_day("2026-10-30"),
+            "today": kr_day("2026-11-02", is_open),
+            "nextBusinessDay": kr_day("2026-11-03"),
+        }})
     )
+
+
+def kr_day(d: str, is_open: bool = True) -> dict:
+    """스펙 형식의 하루 (휴장일은 integrated가 null)."""
+    regular = {"startTime": f"{d}T09:00:00+09:00", "singlePriceAuctionStartTime": f"{d}T15:20:00+09:00",
+               "endTime": f"{d}T15:30:00+09:00"}
+    return {"date": d, "integrated": {"preMarket": None, "regularMarket": regular, "afterMarket": None} if is_open else None}
 
 
 async def test_check_passes_for_plain_etf(client, base_url):
@@ -93,6 +104,27 @@ async def test_check_flags_problems(client, base_url, kwargs, problem):
         report = await run_check(client, ["496080"], RiskConfig(), today=date(2026, 11, 2))
     assert not report.ok
     assert any(problem in p for p in report.candidates[0].problems)
+
+
+async def test_market_calendar_parses_spec_shape(client, base_url):
+    with respx.mock() as mock:
+        _mock_api(mock, base_url, is_open=False)
+        days = await client.get_market_calendar("KR")
+        report = await run_check(client, ["496080"], RiskConfig(), today=date(2026, 11, 2))
+    assert [(d.date, d.is_open) for d in days] == [
+        (date(2026, 10, 30), True), (date(2026, 11, 2), False), (date(2026, 11, 3), True)]
+    assert days[0].close_time == datetime(2026, 10, 30, 15, 30, tzinfo=KST)
+    assert report.market_open_today is False and report.errors == []
+
+
+async def test_check_continues_when_calendar_shape_is_unexpected(client, base_url):
+    with respx.mock() as mock:
+        _mock_api(mock, base_url)
+        mock.get(f"{base_url}/api/v1/market-calendar/KR").mock(
+            return_value=httpx.Response(200, json={"result": {"today": {"integrated": None}}}))
+        report = await run_check(client, ["496080"], RiskConfig(), today=date(2026, 11, 2))
+    assert any(e.startswith("장 운영 정보") for e in report.errors)
+    assert report.candidates[0].price == 26105  # 뒤 점검은 그대로 진행
 
 
 def test_select_account_prefers_configured_seq():

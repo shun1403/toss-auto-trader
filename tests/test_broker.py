@@ -283,3 +283,47 @@ async def test_order_info_rate_drops_to_3_between_0900_and_0910(clock):
     now["t"] = datetime(2026, 11, 2, 9, 10, tzinfo=KST)
     assert limiter.rate_of(RateGroup.ORDER_INFO) == 6
     assert limiter.rate_of(RateGroup.ACCOUNT) == 1
+
+
+# ---------------------------------------------------------------- spec/openapi.json 형식
+
+
+async def test_spec_shapes_for_market_and_account_endpoints(env, token_route, base_url):
+    from decimal import Decimal
+
+    client, _ = env
+    token_route.get(f"{base_url}/api/v1/stocks").mock(return_value=httpx.Response(200, json={"result": [{
+        "symbol": "496080", "name": "TIGER 코리아밸류업", "securityType": "ETF", "status": "ACTIVE",
+        "leverageFactor": "1", "koreanMarketDetail": {
+            "liquidationTrading": False, "nxtSupported": True, "krxTradingSuspended": False, "nxtTradingSuspended": True}}]}))
+    token_route.get(f"{base_url}/api/v1/commissions").mock(return_value=httpx.Response(200, json={"result": [
+        {"marketCountry": "US", "commissionRate": "0.001"}, {"marketCountry": "KR", "commissionRate": "0.00015"}]}))
+    bp = token_route.get(f"{base_url}/api/v1/buying-power").mock(return_value=httpx.Response(200, json={"result": {
+        "currency": "KRW", "cashBuyingPower": "100000"}}))
+    fx = token_route.get(f"{base_url}/api/v1/exchange-rate").mock(return_value=httpx.Response(200, json={"result": {
+        "baseCurrency": "USD", "quoteCurrency": "KRW", "rate": "1385.5", "midRate": "1380"}}))
+    token_route.get(f"{base_url}/api/v1/candles").mock(return_value=httpx.Response(200, json={"result": {
+        "candles": [{"timestamp": "2026-10-30T00:00:00+09:00", "openPrice": "26000", "highPrice": "26200",
+                     "lowPrice": "25900", "closePrice": "26105", "volume": "1000", "currency": "KRW"}],
+        "nextBefore": None}}))
+
+    stock = await client.get_stock("496080")
+    assert stock.trading_suspended is True and stock.liquidation_trading is False  # NXT 정지도 정지로 본다
+    assert stock.leverage_factor == Decimal("1")
+    assert (await client.get_commissions()).commission_rate == Decimal("0.00015")  # KR 항목
+    assert (await client.get_buying_power()).cash_buying_power == 100_000
+    assert bp.calls[0].request.url.params["currency"] == "KRW"  # 필수 파라미터
+    assert (await client.get_exchange_rate()).rate == Decimal("1385.5")
+    assert dict(fx.calls[0].request.url.params) == {"baseCurrency": "USD", "quoteCurrency": "KRW"}
+    page = await client.get_candles("496080", "1d")
+    assert page.candles[0].close == Decimal("26105") and page.next_before is None
+
+
+def test_unfilled_order_with_null_fees_validates():
+    o = Order.model_validate({
+        "orderId": "o1", "symbol": "496080", "side": "BUY", "orderType": "LIMIT", "timeInForce": "DAY",
+        "status": "PENDING", "price": "26100", "quantity": "3", "currency": "KRW",
+        "orderedAt": "2026-11-03T15:00:01.000+09:00", "execution": {
+            "filledQuantity": "0", "averageFilledPrice": None, "filledAmount": None, "commission": None, "tax": None,
+            "filledAt": None, "settlementDate": None}})
+    assert o.execution.commission == 0 and o.execution.tax == 0 and o.execution.filled_quantity == 0

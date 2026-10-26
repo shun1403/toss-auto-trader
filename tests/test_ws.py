@@ -55,6 +55,12 @@ async def wait_for(cond, timeout=3.0):
         await asyncio.sleep(0.01)
 
 
+def trade_frame(price):
+    return json.dumps({"type": "message", "topic": "trade:kr:496080",
+                       "data": {"price": str(price), "volume": "1", "timestamp": "2026-11-03T14:59:59+09:00",
+                                "currency": "KRW"}})
+
+
 def make_client(url, **kw):
     reconnects = []
 
@@ -80,10 +86,10 @@ def make_client(url, **kw):
 
 def test_build_subscriptions():
     subs = build_subscriptions(["496080", "495050"], account_seq=17)
-    assert {"channel": "trade:kr", "symbol": "496080"} in subs
-    assert {"channel": "orderbook:kr", "symbol": "495050"} in subs
-    assert {"channel": "personal:order", "accountSeq": "17"} in subs
-    assert len(subs) == 5
+    assert subs == [{"type": "trade:kr", "codes": ["496080", "495050"]},
+                    {"type": "orderbook:kr", "codes": ["496080", "495050"]},
+                    {"type": "personal:order", "codes": ["17"]}]
+    assert build_subscriptions([], account_seq=None) == []  # 빈 codes는 서버가 거부
 
 
 async def test_subscribes_on_connect_with_auth_and_queues_messages():
@@ -91,7 +97,7 @@ async def test_subscribes_on_connect_with_auth_and_queues_messages():
 
         async def script(ws, received):
             await wait_for(lambda: received)
-            await ws.send(json.dumps({"channel": "trade:kr", "data": {"symbol": "496080", "price": 26105}}))
+            await ws.send(trade_frame(26105))
             await ws.wait_closed()
 
         srv.script = [script]
@@ -99,9 +105,9 @@ async def test_subscribes_on_connect_with_auth_and_queues_messages():
         task = asyncio.create_task(client.run())
         try:
             msg = await asyncio.wait_for(client.queue.get(), 3)
-            assert msg["channel"] == "trade:kr"
+            assert msg["topic"] == "trade:kr:496080"
             first = json.loads(srv.connections[0][0])
-            assert isinstance(first, list) and {"channel": "personal:order", "accountSeq": "17"} in first
+            assert isinstance(first, list) and {"type": "personal:order", "codes": ["17"]} in first
             assert srv.headers[0]["authorization"] == "Bearer tok-ws"
         finally:
             await client.stop()
@@ -133,7 +139,7 @@ async def test_server_shutdown_message_triggers_reconnect():
 
         async def shutdown(ws, received):
             await wait_for(lambda: received)
-            await ws.send(json.dumps({"type": "server-shutdown"}))
+            await ws.send(json.dumps({"type": "error", "error": {"code": "server-shutdown", "message": "재연결"}}))
             await ws.wait_closed()
 
         srv.script = [shutdown]
@@ -165,7 +171,7 @@ async def test_receive_loop_does_not_block_on_slow_consumer():
         async def burst(ws, received):
             await wait_for(lambda: received)
             for i in range(2000):
-                await ws.send(json.dumps({"channel": "trade:kr", "data": {"symbol": "496080", "price": i}}))
+                await ws.send(trade_frame(i))
             await ws.wait_closed()
 
         srv.script = [burst]
@@ -184,7 +190,7 @@ async def test_invalid_json_is_counted_not_fatal():
         async def junk(ws, received):
             await wait_for(lambda: received)
             await ws.send("not json")
-            await ws.send(json.dumps({"channel": "trade:kr", "data": {"symbol": "496080", "price": 1}}))
+            await ws.send(trade_frame(1))
             await ws.wait_closed()
 
         srv.script = [junk]
@@ -192,8 +198,32 @@ async def test_invalid_json_is_counted_not_fatal():
         task = asyncio.create_task(client.run())
         try:
             msg = await asyncio.wait_for(client.queue.get(), 3)
-            assert msg["data"]["price"] == 1
+            assert msg["data"]["price"] == "1"
             assert client.invalid_messages == 1
+        finally:
+            await client.stop()
+            await task
+
+
+async def test_ack_and_error_frames_are_not_queued():
+    async with MockServer() as srv:
+
+        async def frames(ws, received):
+            await wait_for(lambda: received)
+            await ws.send(json.dumps({"type": "subscriptions", "subscribed": ["trade:kr:496080"], "rejected": [
+                {"target": "orderbook:kr:999999", "code": "stock-not-found", "message": "없음"}]}))
+            await ws.send(json.dumps({"type": "error", "error": {"code": "rate-limit-exceeded", "message": "x"}}))
+            await ws.send(json.dumps({"type": "pong"}))
+            await ws.send(trade_frame(7))
+            await ws.wait_closed()
+
+        srv.script = [frames]
+        client, _ = make_client(srv.url)
+        task = asyncio.create_task(client.run())
+        try:
+            msg = await asyncio.wait_for(client.queue.get(), 3)
+            assert msg["data"]["price"] == "7" and client.queue.empty()
+            assert client.reconnect_count == 0  # 일반 error 프레임으로는 재연결하지 않는다
         finally:
             await client.stop()
             await task

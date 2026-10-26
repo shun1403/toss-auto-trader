@@ -11,7 +11,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class _ApiModel(BaseModel):
@@ -125,10 +125,10 @@ class PriceLimits(_ApiModel):
 
 class Candle(_ApiModel):
     time: datetime | date = Field(validation_alias=AliasChoices("time", "date", "timestamp", "openTime"))
-    open: Decimal
-    high: Decimal
-    low: Decimal
-    close: Decimal
+    open: Decimal = Field(validation_alias=AliasChoices("openPrice", "open"))
+    high: Decimal = Field(validation_alias=AliasChoices("highPrice", "high"))
+    low: Decimal = Field(validation_alias=AliasChoices("lowPrice", "low"))
+    close: Decimal = Field(validation_alias=AliasChoices("closePrice", "close"))
     volume: Decimal | None = None
 
 
@@ -152,6 +152,16 @@ class StockInfo(_ApiModel):
     )
     listing_status: str | None = Field(default=None, validation_alias=AliasChoices("listingStatus", "status"))
 
+    @model_validator(mode="before")
+    @classmethod
+    def _kr_detail(cls, v: Any) -> Any:
+        """거래정지·정리매매는 koreanMarketDetail 안에 있다(미국 종목은 null). KRX·NXT 중 하나라도 정지면 정지로 본다."""
+        if isinstance(v, dict) and isinstance(v.get("koreanMarketDetail"), dict):
+            d = v["koreanMarketDetail"]
+            v = {**v, "tradingSuspended": bool(d.get("krxTradingSuspended") or d.get("nxtTradingSuspended")),
+                 "liquidationTrading": bool(d.get("liquidationTrading"))}
+        return v
+
 
 class StockWarning(_ApiModel):
     type: str | None = Field(default=None, validation_alias=AliasChoices("type", "warningType", "code"))
@@ -166,7 +176,12 @@ class Execution(_ApiModel):
     tax: int = 0
     settlement_date: date | None = Field(default=None, validation_alias=AliasChoices("settlementDate"))
 
-    _v = field_validator("filled_amount", "commission", "tax", mode="before")(_krw)
+    _v = field_validator("filled_amount", mode="before")(_krw)
+
+    @field_validator("commission", "tax", mode="before")
+    @classmethod
+    def _fee_or_zero(cls, v: Any) -> Any:
+        return 0 if v is None else _krw(v)  # 체결 전에는 null
 
     @field_validator("filled_quantity", mode="before")
     @classmethod
@@ -217,10 +232,18 @@ class Commission(_ApiModel):
 
 
 class MarketDay(_ApiModel):
+    """`/market-calendar/KR`의 하루. 스펙에는 isOpen이 없고 정규장(integrated.regularMarket) 유무로 판단한다."""
+
     date: date
-    is_open: bool = Field(validation_alias=AliasChoices("isOpen", "open", "isTradingDay"))
-    open_time: datetime | None = Field(default=None, validation_alias=AliasChoices("openTime", "marketOpenTime"))
-    close_time: datetime | None = Field(default=None, validation_alias=AliasChoices("closeTime", "marketCloseTime"))
+    is_open: bool
+    open_time: datetime | None = None
+    close_time: datetime | None = None
+
+    @classmethod
+    def from_kr_day(cls, d: dict[str, Any]) -> MarketDay:
+        regular = (d.get("integrated") or {}).get("regularMarket")  # 휴장일은 integrated가 null
+        return cls(date=d["date"], is_open=regular is not None,
+                   open_time=(regular or {}).get("startTime"), close_time=(regular or {}).get("endTime"))
 
 
 class ExchangeRate(_ApiModel):
