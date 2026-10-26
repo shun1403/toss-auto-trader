@@ -130,6 +130,27 @@ $cred = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\
 
 # ------------------------------------------------------------------ 5. 설정 파일
 Step 5 "설정 파일"
+$riskToml = Join-Path $target "config\risk.toml"
+$dbFile = Join-Path $target "state\trader.sqlite3"
+if (-not (Test-Path $riskToml)) {
+    if (Test-Path $dbFile) {
+        Warn "기존 원장(state\trader.sqlite3)이 있어 운용 금액을 묻지 않습니다(원장의 최초 금액은 바꿀 수 없음)."
+    } else {
+        Write-Host "  자동매매 전용 계좌에 넣은 금액을 원 단위로 입력하세요. 이 금액과 그 안의 수익만 운용합니다."
+        Write-Host "  (설치 뒤에는 바꿀 수 없습니다. 바로 Enter를 누르면 100000)"
+        $capital = 0
+        while ($capital -lt 30000) {
+            $ans = (Read-Host "  운용 금액(원)").Trim().Replace(",", "")
+            if (-not $ans) { $capital = 100000; break }
+            if ($ans -match '^\d+$') { $capital = [int]$ans }
+            if ($capital -lt 30000) { Warn "30000원 이상 숫자로 입력하세요 (예비금 20,000원 + ETF 1주)" }
+        }
+        $text = (Get-Content (Join-Path $target "config\risk.example.toml") -Raw -Encoding UTF8) `
+            -replace '(?m)^initial_capital_krw\s*=\s*\d+', "initial_capital_krw = $capital"
+        [IO.File]::WriteAllText($riskToml, $text, (New-Object System.Text.UTF8Encoding($false)))
+        Info ("config\risk.toml 생성 (운용 금액 {0:N0}원, 예비금 20,000원 → 매수 가능 약 {1:N0}원)" -f $capital, ($capital - 20000))
+    }
+}
 foreach ($name in @("app", "risk", "strategy", "news")) {
     $dst = Join-Path $target "config\$name.toml"
     if (-not (Test-Path $dst)) {

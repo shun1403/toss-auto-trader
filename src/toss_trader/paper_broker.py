@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import itertools
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -78,6 +79,8 @@ class PaperBroker:
     in_progress_responses: int = 0
     reject_next: str | None = None
     listeners: list[Callable[[Order], Any]] = field(default_factory=list)
+    # 재시작해도 이전 실행의 주문번호와 겹치지 않도록 실행마다 다른 접두어를 쓴다
+    id_prefix: str = field(default_factory=lambda: "P" + uuid.uuid4().hex[:6])
     _ids: Any = field(default_factory=lambda: itertools.count(1))
 
     def __post_init__(self) -> None:
@@ -113,7 +116,7 @@ class PaperBroker:
             need = int(payload["quantity"]) * int(payload["price"])
             if need + estimate_commission(need, self.commission_rate) > self.cash - self._reserved_cash():
                 raise ApiError(422, "insufficient-buying-power", "매수 가능 금액 부족")
-        order = _PaperOrder(f"P{next(self._ids):06d}", key, dict(payload), now)
+        order = _PaperOrder(self._next_id(), key, dict(payload), now)
         self.orders[order.order_id] = order
         self._emit(order)
         if self.lose_next_ack:
@@ -129,7 +132,7 @@ class PaperBroker:
             raise ApiError(422, "order-not-cancelable", o.status)
         o.status = OrderStatus.CANCELED
         self._emit(o)
-        cancel_id = f"P{next(self._ids):06d}"
+        cancel_id = self._next_id()
         return OrderAck(orderId=cancel_id)
 
     async def get_order(self, order_id: str) -> Order:
@@ -180,6 +183,15 @@ class PaperBroker:
             if o.status in _OPEN:
                 o.status = OrderStatus.CANCELED
                 self._emit(o)
+
+    def _next_id(self) -> str:
+        return f"{self.id_prefix}-{next(self._ids):06d}"
+
+    def restore(self, cash: int, holdings: dict[str, int]) -> None:
+        """재시작 시 원장 기준으로 가상 잔고를 되살린다(페이퍼 주문은 메모리에만 있어 사라진다)."""
+        self.cash = cash
+        self.holdings = {k: v for k, v in holdings.items() if v > 0}
+        self.orders.clear()
 
     def _reserved_cash(self) -> int:
         total = 0
