@@ -380,6 +380,25 @@ class TraderApp:
             self.reconciler.rate = rate
 
 
+def restore_paper_state(paper: Any, executor: Executor) -> int:
+    """페이퍼 모드 재시작: 가상 잔고를 원장(전략 현금·보유)으로 되살리고, 사라진 페이퍼 주문은 취소로 정리한다.
+
+    페이퍼 브로커는 메모리에만 있으므로 서비스 재시작·재부팅 뒤 이렇게 맞추지 않으면 대사가 어긋나 매수가 멈춘다.
+    이미 체결된 부분은 원장에 남아 있으므로 그대로다.
+    """
+    ledger = executor.ledger
+    paper.restore(ledger.strategy_cash(), {p.symbol: p.qty for p in ledger.positions()})
+    stale = executor.intents_in(OPEN_STATES)
+    for row in stale:
+        executor.set_state(row["intent_id"], IntentState.CANCELED,
+                           risk_result_json=json.dumps({"paper_restart": "재시작으로 페이퍼 미체결 주문 소멸"},
+                                                       ensure_ascii=False))
+    ledger.conn.execute("UPDATE broker_orders SET status='CANCELED' WHERE status IN ('PENDING','PARTIAL_FILLED')")
+    if stale:
+        ledger.add_alert("INFO", "PAPER_RESTART", f"재시작으로 페이퍼 미체결 주문 {len(stale)}건을 취소로 정리")
+    return len(stale)
+
+
 # ---------------------------------------------------------------- 실제 연결
 
 
@@ -495,6 +514,7 @@ async def run_service(config: Config, config_dir: Path, mode_arg: str | None) ->
         app = TraderApp(config, ledger, gw, port, account, mode=mode, config_dir=config_dir,
                         port_kind="paper" if paper is not None else "live")
         if paper is not None:
+            restore_paper_state(paper, app.executor)
             paper.listeners.append(lambda o: asyncio.get_running_loop().create_task(app.executor.on_order_update(o)))
         await app.startup()
 

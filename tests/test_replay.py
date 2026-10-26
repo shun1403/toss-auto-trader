@@ -329,3 +329,35 @@ def test_recent_q90_reads_0_9_quantile(tmp_path):
         w.ledger.conn.execute("INSERT INTO forecasts(run_at, status, quantiles_json) VALUES (?,?,?)",
                               ("2026-11-03T14:40:00+09:00", "OK", json.dumps(qs)))
     assert w.app._recent_q90() == pytest.approx([math.expm1(0.02), math.expm1(-0.01)])
+
+
+async def test_paper_restart_restores_balance_and_reconciles(tmp_path):
+    from toss_trader.main import restore_paper_state
+
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    w.paper.on_trade("496080", 26_000, 2)  # 3주 중 2주만 체결된 상태에서
+    await w.drain()
+    assert w.ledger.position("496080").qty == 2
+    old_ids = set(w.paper.orders)
+
+    # 서비스 재시작 → 페이퍼 브로커는 빈 상태로 새로 만들어진다
+    paper2 = PaperBroker(now=w.clock)
+    w2 = TraderApp(w.config, w.ledger, w.gw, paper2, PaperAccount(paper2), mode=lambda: Mode.PAPER, now=w.clock,
+                   config_dir=tmp_path / "config")
+    assert restore_paper_state(paper2, w2.executor) == 1
+    assert paper2.cash == w.ledger.strategy_cash() and paper2.holdings == {"496080": 2}
+    await w2.startup()
+    run = w.ledger.conn.execute("SELECT ok, diffs_json FROM reconciliation_runs ORDER BY id DESC").fetchone()
+    assert run[0] == 1, run
+    assert w2.kill.halt_state(DAY1).value == "NONE"
+    # 새 실행의 주문번호는 이전 실행과 겹치지 않는다
+    iid = w2.executor.create_intent(symbol="496080", side="SELL", qty=1, limit_price=26_100, dossier_id=None)
+    from toss_trader.risk import evaluate
+    from test_risk import RISK, holding_ctx, sell_req
+    order = evaluate(sell_req(qty=1, limit_price=26_100, intent_id=iid),
+                     holding_ctx(now=w.clock(), price_at=w.clock(), price=26_100, position_qty=2, sellable_qty=2), RISK).order
+    await w2.executor.submit(order)
+    assert not (set(paper2.orders) & old_ids)
