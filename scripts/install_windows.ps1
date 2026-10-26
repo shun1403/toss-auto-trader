@@ -51,7 +51,7 @@ $password = $Credential.GetNetworkCredential().Password
 
 # ------------------------------------------------------------------ 2. 디렉터리·권한
 Write-Step "2. 디렉터리와 비밀 파일 권한"
-foreach ($d in @("state", "state\insights", "logs", "reports", "reports\daily", "reports\evidence", "reports\backtest", "reports\validation")) {
+foreach ($d in @("state", "state\insights", "state\private", "logs", "reports", "reports\daily", "reports\evidence", "reports\backtest", "reports\validation")) {
     New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir $d) | Out-Null
 }
 New-Item -ItemType Directory -Force -Path $SecretsDir | Out-Null
@@ -63,15 +63,20 @@ if (-not (Test-Path $secrets)) {
 }
 # 상속 해제 + trader 읽기 + 관리자 전체
 icacls $SecretsDir /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "${ServiceUser}:(OI)(CI)R" | Out-Null
+# state\: 대시보드·notify_agent는 로그온 사용자(UAC로 관리자 권한 없이)로 돌기 때문에 그 사용자에게도 수정 권한을 준다
+$DesktopUser = "$env:USERDOMAIN\$env:USERNAME"
 $state = Join-Path $InstallDir "state"
-icacls $state /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "${ServiceUser}:(OI)(CI)M" | Out-Null
+icacls $state /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "${ServiceUser}:(OI)(CI)M" "${DesktopUser}:(OI)(CI)M" | Out-Null
+# state\private\ (토큰): 상속 해제 + trader·관리자만
+icacls (Join-Path $state "private") /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "${ServiceUser}:(OI)(CI)M" | Out-Null
+Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $state "token.json"), (Join-Path $state "token.json.lock"), (Join-Path $state "token.tmp")
 foreach ($d in @("logs", "reports")) {
     icacls (Join-Path $InstallDir $d) /grant "${ServiceUser}:(OI)(CI)M" | Out-Null
 }
 Copy-Item -Force (Join-Path $InstallDir "docs\VALIDATION_TEMPLATE.md") (Join-Path $InstallDir "reports\validation\template.md") -ErrorAction SilentlyContinue
 [Environment]::SetEnvironmentVariable("TOSS_TRADER_SECRETS_FILE", $secrets, "Machine")
 $env:TOSS_TRADER_SECRETS_FILE = $secrets
-Write-Host "권한 설정 완료 (secrets.env, state\token.json은 $ServiceUser·관리자만 접근)"
+Write-Host "권한 설정 완료 (secrets.env, state\private\token.json은 $ServiceUser·관리자만 접근)"
 
 # ------------------------------------------------------------------ 3. 서비스
 if (-not $SkipService) {

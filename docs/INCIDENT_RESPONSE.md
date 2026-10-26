@@ -76,5 +76,5 @@
 ## 토큰 문제
 
 - 증상: 401 반복, 다른 프로세스와 토큰 경쟁
-- 클라이언트당 유효 토큰은 1개다. 모든 프로세스는 `state\token.json`을 공유한다.
-- 조치: `state\token.json` 삭제 후 `toss-trader check`. 같은 키를 다른 PC·프로그램에서 쓰고 있지 않은지 확인.
+- 클라이언트당 유효 토큰은 1개다. 모든 프로세스는 `state\private\token.json`을 공유한다.
+- 조치: `state\private\token.json` 삭제 후 `toss-trader check`. 같은 키를 다른 PC·프로그램에서 쓰고 있지 않은지 확인.

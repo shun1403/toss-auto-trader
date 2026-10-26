@@ -260,7 +260,8 @@ class PathsConfig(_Strict):
 
     @property
     def token_path(self) -> Path:
-        return self.state_dir / "token.json"
+        # state\는 대시보드(로그온 사용자)도 쓰므로 토큰은 trader·관리자만 접근하는 하위 폴더에 둔다
+        return self.state_dir / "private" / "token.json"
 
     @property
     def kill_file(self) -> Path:

@@ -48,7 +48,7 @@
 ## 4. 키 교체
 
 1. 토스증권 WTS에서 새 키 발급 → `secrets.env`의 `TOSS_CLIENT_ID/SECRET` 교체
-2. `state\token.json` 삭제(새 키로 토큰을 다시 받게)
+2. `state\private\token.json` 삭제(새 키로 토큰을 다시 받게)
 3. `nssm restart toss-trader` → `toss-trader check`
 4. 네이버·LLM 키도 같은 방식(분석 작업은 다음 실행부터 반영)
 

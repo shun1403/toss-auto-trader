@@ -509,7 +509,7 @@ INTENT_CREATED → RISK_APPROVED → (승인 모드) AWAITING_USER → USER_APPR
 - 프로그램: `C:\toss-trader\` (코드, `state\`, `logs\`, `reports\`)
 - 비밀 파일: `C:\ProgramData\toss-trader\secrets.env` — `icacls`로 상속을 끊고 `trader` 계정과 관리자만 읽게 한다.
   - `TOSS_CLIENT_ID`, `TOSS_CLIENT_SECRET`, `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`, `LLM_API_KEY`, (나중) `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
-- `state\token.json`도 같은 방식으로 권한을 제한한다.
+- `state\private\token.json`도 같은 방식으로 권한을 제한한다.
 - 코드는 경로를 `pathlib`로 다루고, 파일 락은 `filelock`을 쓴다.
 
 ### 11.3 PC 설정
@@ -573,7 +573,7 @@ C:\toss-trader\
 │   ├── fetch_spec.ps1  backfill.py  backtest.py
 │   ├── daily_report.py  healthcheck.py  ip_watch.py
 │   └── install_windows.ps1         # NSSM 서비스·작업 스케줄러 등록
-├── state\    (gitignore) trader.sqlite3, token.json, trader.lock, KILL, LIVE_ARMED, insights\
+├── state\    (gitignore) trader.sqlite3, private\token.json, trader.lock, KILL, LIVE_ARMED, insights\
 ├── logs\     (gitignore)
 └── reports\  (gitignore) daily\, evidence\, backtest\, validation\
 ```
@@ -618,7 +618,7 @@ C:\toss-trader\
 
 - 파일: `auth.py`, `broker.py`, `models.py`, `tests\test_auth.py`, `tests\test_broker.py`
 - 단계
-  1. 공유 토큰 캐시: `state\token.json` + `filelock`. 만료 5분 전에만 재발급하고, 다른 프로세스가 갱신했으면 그 토큰을 쓴다. `401 invalid-token`이면 락을 잡고 1회만 재발급한다.
+  1. 공유 토큰 캐시: `state\private\token.json` + `filelock`. 만료 5분 전에만 재발급하고, 다른 프로세스가 갱신했으면 그 토큰을 쓴다. `401 invalid-token`이면 락을 잡고 1회만 재발급한다.
   2. 그룹별 토큰 버킷 rate limiter (4.2절 수치, 09:00~09:10 ORDER_INFO 3/s)
   3. 재시도: 429는 `Retry-After`, 5xx·타임아웃은 지수 백오프 + jitter, 최대 3회. **주문 생성은 자동 재시도하지 않는다.**
   4. `403`은 재시도하지 않고 `HALT_ALL` + 알림
