@@ -76,7 +76,7 @@ class DashboardActions:
                 async def _no(_row):
                     raise RuntimeError
 
-                q = ApprovalQueue(ex, _no, deadline=self.cfg.strategy.schedule.approval_deadline, now=self.now)
+                q = ApprovalQueue(ex, _no, schedule=self.cfg.strategy.schedule, now=self.now)
                 ident = str(body.get("id", ""))
                 if len(ident) < 8:
                     return False, "주문 ID가 올바르지 않습니다."

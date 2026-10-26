@@ -61,6 +61,16 @@ market_max_age_min = 45   # market_job 14:30 → 15:00 판단
 news_max_age_min = 60     # news_job 14:25 → 15:00 판단
 
 [schedule]
+# 판단 시각: 장중 09:15부터 15:00까지 15분마다(하루 24번).
+# 각 판단 7분 전에 앞 판단의 미체결 매수를 취소하고, 5분 전에 대사한 뒤 다시 판단한다.
+# 그래서 주문이 체결 안 되거나 승인을 놓쳐도 같은 날 다음 시각에 다시 시도한다.
+# 시각을 직접 고르려면 decision_times = [10:00:00, 14:00:00] 처럼(간격 15분 이상).
+# 하루 한 번만 하려면 decision_every_min = 0 → decision_time 한 번.
+decision_every_min = 15
+first_decision = 09:15:00
+last_decision = 15:00:00
+decision_times = []
 decision_time = 15:00:00
-approval_deadline = 15:10:00
+approval_window_min = 10        # 판단마다 승인 대기 시간(분). approval_deadline을 넘지 않음
+approval_deadline = 15:10:00    # 하루 마지막 승인 마감
 cancel_open_orders_time = 15:15:00

@@ -2,7 +2,7 @@
 
 import json
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_evidence import forecast_data, market_data, news_data  # noqa: E402
 
-from toss_trader.config import AppConfig, Config, Mode, PathsConfig  # noqa: E402
+from toss_trader.config import AppConfig, Config, Mode, PathsConfig, Schedule, StrategyConfig  # noqa: E402
 from toss_trader.execution import IntentState  # noqa: E402
 from toss_trader.insights.reader import write_insight  # noqa: E402
 from toss_trader.ledger import Ledger  # noqa: E402
@@ -87,13 +87,17 @@ def write_insights(insights, day, *, news=True, market=True, forecast=True, at=N
 
 
 class World:
-    def __init__(self, tmp_path, mode=Mode.PAPER, live_trading=False):
+    def __init__(self, tmp_path, mode=Mode.PAPER, live_trading=False, decision_times=None, start=None, schedule=None):
         self.tmp = tmp_path
         cfg_dir = tmp_path / "config"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "events.toml").write_text("updated = 2026-10-25\n", encoding="utf-8")
-        self.config = Config(app=AppConfig(mode=mode, live_trading=live_trading, paths=PathsConfig(base_dir=tmp_path)))
+        strategy = StrategyConfig(schedule=schedule or Schedule(decision_times=decision_times or [], decision_every_min=0))
+        self.config = Config(app=AppConfig(mode=mode, live_trading=live_trading, paths=PathsConfig(base_dir=tmp_path)),
+                             strategy=strategy)
         self.clock = Clock()
+        if start:
+            self.clock.at(*start)
         self.ledger = Ledger.open(self.config.app.paths.db_path)
         self.gw = FakeGateway(self.clock)
         self.paper = PaperBroker(now=self.clock)
@@ -361,3 +365,75 @@ async def test_paper_restart_restores_balance_and_reconciles(tmp_path):
                      holding_ctx(now=w.clock(), price_at=w.clock(), price=26_100, position_qty=2, sellable_qty=2), RISK).order
     await w2.executor.submit(order)
     assert not (set(paper2.orders) & old_ids)
+
+
+# ---------------------------------------------------------------- 하루 여러 번 판단
+
+
+async def test_unfilled_buy_is_retried_at_next_cycle(tmp_path):
+    w = World(tmp_path, decision_times=[time(10, 0), time(11, 0)], start=(9, 0))
+    await w.app.startup()
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 9, 50, tzinfo=KST))
+    await w.tick_at(10, 0, 1)
+    [first] = w.intents()
+    assert first["state"] == IntentState.ACCEPTED  # 체결 안 됨(가격이 안 옴)
+
+    await w.tick_at(10, 53)  # 다음 판단 7분 전: 미체결 매수 취소
+    assert w.app.executor.intent(first["intent_id"])["state"] == IntentState.CANCELED
+    assert w.alerts("CYCLE_CANCEL") == 1
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 10, 50, tzinfo=KST))
+    await w.tick_at(10, 55)
+    assert w.ledger.conn.execute("SELECT trigger, ok FROM reconciliation_runs ORDER BY id DESC").fetchone() == ("1055", 1)
+    w.gw.price, w.gw.ask, w.gw.bid = 26_000, 26_000, 25_995
+    await w.tick_at(11, 0, 1)
+    second = [i for i in w.intents() if i["intent_id"] != first["intent_id"]]
+    assert len(second) == 1 and second[0]["state"] == IntentState.ACCEPTED and second[0]["limit_price"] == 26_000
+    assert w.ledger.conn.execute("SELECT COUNT(*) FROM evidence_dossiers").fetchone()[0] == 2
+    w.paper.on_trade("496080", 25_995, 5)  # 지정가보다 낮은 체결이 와야 페이퍼 체결
+    await w.drain()
+    assert w.ledger.position("496080").qty == 3
+    w.ledger.check_invariant()
+
+
+async def test_missed_approval_gets_new_request_next_cycle(tmp_path):
+    w = World(tmp_path, mode=Mode.APPROVE, live_trading=True, decision_times=[time(10, 0), time(11, 0)], start=(9, 0))
+    await w.app.startup()
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 9, 50, tzinfo=KST))
+    await w.tick_at(10, 0, 1)
+    [first] = w.intents()
+    assert first["state"] == IntentState.AWAITING_USER
+    await w.tick_at(10, 11)  # 승인 대기 10분 경과 → 자동 마감
+    assert w.app.executor.intent(first["intent_id"])["state"] == IntentState.EXPIRED
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 10, 50, tzinfo=KST))
+    await w.tick_at(11, 0, 1)
+    pending = w.app.approvals.pending()
+    assert len(pending) == 1 and pending[0]["intent_id"] != first["intent_id"]
+    w.clock.at(11, 5)
+    assert await w.app.approvals.approve(pending[0]["intent_id"][:8]) == IntentState.ACCEPTED
+
+
+async def test_restart_mid_day_skips_past_cycles_only(tmp_path):
+    w = World(tmp_path, decision_times=[time(10, 0), time(13, 0)], start=(11, 30))
+    await w.app.startup()
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 11, 25, tzinfo=KST))
+    await w.tick_at(11, 31)
+    assert w.ledger.conn.execute("SELECT COUNT(*) FROM evidence_dossiers").fetchone()[0] == 0
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 12, 50, tzinfo=KST))
+    await w.tick_at(13, 0, 1)
+    assert w.ledger.conn.execute("SELECT COUNT(*) FROM evidence_dossiers").fetchone()[0] == 1
+
+
+async def test_default_schedule_decides_every_15_minutes_from_open(tmp_path):
+    w = World(tmp_path, schedule=Schedule(), start=(9, 0))
+    names = {j.name: j.at for j in w.app.jobs}
+    assert names["prepare_0915"] == time(9, 8) and names["reconcile_0915"] == time(9, 10)
+    assert names["decision_1500"] == time(15, 0) and "decision_1445" in names
+    await w.app.startup()
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 9, 0, tzinfo=KST))
+    await w.tick_at(9, 15, 1)
+    [intent] = w.intents()
+    assert intent["state"] == IntentState.ACCEPTED
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 9, 25, tzinfo=KST))
+    await w.tick_at(9, 23)  # 다음 판단(09:30) 7분 전 → 미체결 매수 취소
+    await w.tick_at(9, 30, 1)
+    assert len(w.intents()) == 2

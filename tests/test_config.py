@@ -34,7 +34,7 @@ def test_risk_defaults():
     assert risk.max_drawdown_krw == 5_000
     assert risk.max_symbols_held == 1
     assert risk.max_open_buy_orders == 1
-    assert risk.max_orders_per_day == 6
+    assert risk.max_orders_per_day == 20
     assert risk.allowed_order_types == ["LIMIT"]
     assert risk.allowed_security_types == ["ETF"]
     assert risk.allowed_leverage_factor == [None, Decimal("1.0")]
@@ -129,3 +129,39 @@ def test_partial_secrets_report_only_missing(tmp_path):
 )
 def test_mask_account(raw, expected):
     assert mask_account(raw) == expected
+
+
+def test_schedule_cycles_and_approval_deadline():
+    from datetime import datetime, time
+    from zoneinfo import ZoneInfo
+
+    from toss_trader.config import Schedule
+
+    s = Schedule()
+    cycles = s.cycles()
+    assert cycles[0] == time(9, 15) and cycles[-1] == time(15, 0) and len(cycles) == 24
+    assert Schedule(decision_every_min=0).cycles() == [time(15, 0)]
+    assert Schedule(decision_times=[time(14, 0), time(10, 0)]).cycles() == [time(10, 0), time(14, 0)]
+    assert Schedule(decision_every_min=60, first_decision=time(10, 0), last_decision=time(14, 30)).cycles() == [
+        time(10, 0), time(11, 0), time(12, 0), time(13, 0), time(14, 0)]
+    kst = ZoneInfo("Asia/Seoul")
+    assert s.approval_deadline_for(datetime(2026, 11, 3, 10, 0, 5, tzinfo=kst)) == datetime(2026, 11, 3, 10, 10, 5,
+                                                                                            tzinfo=kst)
+    assert s.approval_deadline_for(datetime(2026, 11, 3, 15, 5, tzinfo=kst)) == datetime(2026, 11, 3, 15, 10, tzinfo=kst)
+
+
+@pytest.mark.parametrize("kw", [
+    dict(decision_times=["10:00:00", "10:10:00"]),  # 간격 15분 미만
+    dict(decision_times=["10:00:00", "10:00:00"]),
+    dict(decision_times=["15:12:00"]),  # 승인 마감 이후
+    dict(approval_window_min=0),
+    dict(approval_deadline="15:20:00"),  # 취소 시각 이후
+    dict(decision_every_min=10),
+    dict(first_decision="09:00:00"),  # 장 시작 직후
+    dict(first_decision="15:00:00", last_decision="14:00:00"),
+])
+def test_schedule_validation(kw):
+    from toss_trader.config import Schedule
+
+    with pytest.raises(ValueError):
+        Schedule(**kw)

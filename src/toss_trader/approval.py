@@ -1,6 +1,7 @@
 """승인 모드 (계획서 10.1, Task 11-5).
 
-- 15:00 판단으로 위험 게이트를 통과한 주문은 AWAITING_USER로 대기한다. 마감은 15:10.
+- 판단에서 위험 게이트를 통과한 주문은 AWAITING_USER로 대기한다. 마감은 요청 후 `approval_window_min`분,
+  단 하루 마지막 마감(`approval_deadline`, 기본 15:10)을 넘지 않는다. 놓쳐도 다음 판단 시각에 다시 판단한다.
 - 승인은 두 단계다. CLI(`approve <id>`)는 DB에 USER_APPROVED만 기록하고(`grant`),
   트레이더가 그 intent를 집어 **위험 게이트를 다시 돌린 뒤** 통과하면 제출한다(`process_granted`).
   같은 프로세스에서는 `approve()`가 두 단계를 한 번에 한다.
@@ -11,9 +12,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
-from datetime import datetime, time
+from datetime import datetime
 from typing import Any
 
+from toss_trader.config import Schedule
 from toss_trader.execution import Executor, IntentState
 from toss_trader.logsetup import get_logger
 from toss_trader.risk import ApprovedOrder, RiskResult
@@ -33,24 +35,26 @@ class ApprovalQueue:
         executor: Executor,
         reevaluate: Reevaluate,
         *,
-        deadline: time = time(15, 10),
+        schedule: Schedule | None = None,
         now: Callable[[], datetime],
     ):
         self.ex = executor
         self._reevaluate = reevaluate
-        self._deadline = deadline
+        self.schedule = schedule or Schedule()
         self._now = now
 
+    def deadline(self, row: dict[str, Any]) -> datetime:
+        return self.schedule.approval_deadline_for(datetime.fromisoformat(row["created_at"]))
+
     def _expired(self, row: dict[str, Any]) -> bool:
-        now = self._now()
-        created = datetime.fromisoformat(row["created_at"])
-        return now.date() != created.date() or now.timetz().replace(tzinfo=None) > self._deadline
+        return self._now() > self.deadline(row)
 
     def request(self, order: ApprovedOrder, risk_json: str) -> None:
         self.ex.set_state(order.intent_id, IntentState.AWAITING_USER, risk_result_json=risk_json)
+        until = self.schedule.approval_deadline_for(self._now())
         self.ex.ledger.add_alert("INFO", "APPROVAL_REQUESTED",
                                  f"{order.side} {order.symbol} {order.qty}주 @ {order.limit_price:,} — "
-                                 f"toss-trader approve {order.intent_id[:8]} (마감 {self._deadline:%H:%M})")
+                                 f"toss-trader approve {order.intent_id[:8]} (마감 {until:%H:%M})")
 
     def pending(self) -> list[dict[str, Any]]:
         return self.ex.intents_in({IntentState.AWAITING_USER})
@@ -68,7 +72,7 @@ class ApprovalQueue:
             raise ApprovalError("이미 승인됨")
         if self._expired(row):
             self.ex.expire(row["intent_id"], "승인 마감 경과")
-            raise ApprovalError("승인 마감(15:10)이 지나 자동 거절됨")
+            raise ApprovalError(f"승인 마감({self.deadline(row):%H:%M})이 지나 자동 거절됨. 다음 판단 시각에 다시 판단한다")
         self.ex.set_state(row["intent_id"], IntentState.USER_APPROVED, approved_by=by,
                           approved_at=self._now().isoformat())
         return row["intent_id"]

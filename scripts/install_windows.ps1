@@ -5,7 +5,7 @@
 .DESCRIPTION
   1. trader에 '일괄 작업으로 로그온' 권한 부여, 디렉터리·비밀 파일 권한(icacls: 상속 해제, trader·관리자만 읽기)
   2. NSSM으로 트레이더 서비스 등록(부팅 시 자동 시작, 비정상 종료 시 재시작)
-  3. 작업 스케줄러 등록: news_job(08:30·14:25), market_job(14:30), forecast_job(14:40),
+  3. 작업 스케줄러 등록: news_job(08:30, 장중 09:00부터 30분마다), market_job(장중 09:00부터 30분마다), forecast_job(14:40),
      healthcheck·ip_watch(5분), backup·daily_report(16:00), notify_agent·dashboard(로그온 시), (선택) telegram_bot
   4. 전원·업데이트 설정 점검 출력
 
@@ -161,9 +161,18 @@ if (-not $SkipTasks) {
     $weekdays = @("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
     function Weekly($hhmm) { New-ScheduledTaskTrigger -Weekly -DaysOfWeek $weekdays -At $hhmm }
     function Every5Min { New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5) }
+    # 장중 반복: 평일 09:00부터 30분마다 15:00까지 (strategy.toml의 판단 시각마다 분석 결과가 30분 안쪽으로 새로움)
+    function WeeklyIntraday($hhmm) {
+        $t = Weekly $hhmm
+        $t.Repetition = (New-ScheduledTaskTrigger -Once -At $hhmm -RepetitionInterval (New-TimeSpan -Minutes 30) `
+            -RepetitionDuration (New-TimeSpan -Hours 6)).Repetition
+        $t
+    }
+    # 이전 버전의 오후 1회 뉴스 작업은 장중 반복 작업으로 바뀌었다
+    Unregister-ScheduledTask -TaskName "news_job_afternoon" -TaskPath "\toss-trader\" -Confirm:$false -ErrorAction SilentlyContinue
     Register-TraderTask "news_job_morning" "-m toss_trader.insights.news_job" (Weekly "08:30")
-    Register-TraderTask "news_job_afternoon" "-m toss_trader.insights.news_job" (Weekly "14:25")
-    Register-TraderTask "market_job" "-m toss_trader.insights.market_job" (Weekly "14:30")
+    Register-TraderTask "news_job_intraday" "-m toss_trader.insights.news_job" (WeeklyIntraday "09:00")
+    Register-TraderTask "market_job" "-m toss_trader.insights.market_job" (WeeklyIntraday "09:00")
     $fpy = Join-Path $InstallDir "forecast\.venv\Scripts\python.exe"
     if (Test-Path $fpy) {
         Register-TraderTask "forecast_job" "forecast\forecast_job.py --base-dir `"$InstallDir`"" (Weekly "14:40") -Exe $fpy

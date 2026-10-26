@@ -7,7 +7,7 @@ max_symbols_held = 1
 daily_realized_loss_limit_krw = 2000  # 위반 시 HALT_BUY_TODAY
 max_drawdown_krw = 5000               # 위반 시 HALT_ALL, resume --confirm 대기
 max_open_buy_orders = 1
-max_orders_per_day = 6
+max_orders_per_day = 20
 allowed_order_types = ["LIMIT"]       # LIMIT 외 값은 로더가 거부한다
 allowed_security_types = ["ETF"]
 allowed_leverage_factor = ["null", "1.0"]  # "null" = 값 없음

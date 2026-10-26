@@ -198,8 +198,7 @@ def _queue(config: Config):
     async def no_reeval(row):  # CLI는 기록만 한다. 재검증·제출은 트레이더가 한다.
         raise RuntimeError("CLI에서는 재검증하지 않음")
 
-    return ApprovalQueue(ex, no_reeval, deadline=config.strategy.schedule.approval_deadline,
-                         now=lambda: datetime.now(KST))
+    return ApprovalQueue(ex, no_reeval, schedule=config.strategy.schedule, now=lambda: datetime.now(KST))
 
 
 def cmd_pending(config: Config) -> int:
