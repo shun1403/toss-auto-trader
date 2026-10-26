@@ -1,5 +1,6 @@
 import sys
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -152,3 +153,10 @@ def test_fetch_public_ip_falls_back():
 
     assert fetch_public_ip(get) == "203.0.113.7"
     assert fetch_public_ip(lambda u: "<html>") is None
+
+
+def test_auto_halts_use_pct_limits():
+    pct = RiskConfig(max_drawdown_pct=Decimal("10"), daily_realized_loss_limit_pct=Decimal("3"))
+    assert evaluate_auto_halts(health(equity=185_000, peak_equity=200_000, realized_pnl_today=-5_999), pct) == []
+    out = evaluate_auto_halts(health(equity=180_000, peak_equity=200_000, realized_pnl_today=-6_000), pct)
+    assert {s for s, _ in out} == {HaltState.HALT_ALL, HaltState.HALT_BUY_TODAY}

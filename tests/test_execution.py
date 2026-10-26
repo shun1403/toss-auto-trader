@@ -366,3 +366,80 @@ def test_force_signal_paper_only():
         with pytest.raises(ForceSignalNotAllowed):
             force_signal(mode, symbol="496080", name="x", action="BUY", qty=1, limit_price=26_105, now=T0,
                          version="1.0.0")
+
+
+# ---------------------------------------------------------------- 실거래 전 보완 (LIVE_READINESS 4절)
+
+
+async def test_cancel_rejected_without_parent_field_restores_state(h):
+    """토스 응답에는 원주문 필드가 없다 → 취소 요청 때 기록한 원주문으로 재조회해 상태를 되돌린다."""
+    iid = h.intent(qty=2)
+    await h.ex.submit(h.approved(iid))
+    oid = next(iter(h.paper.orders))
+    h.paper.cancel_order = _reject_cancel_with_ack(h)  # 취소 접수 응답만 오고 실제로는 거부되는 상황
+    await h.ex.cancel_intent(iid)
+    assert h.state(iid) is IntentState.CANCELING
+    cancel_id = h.ledger.conn.execute(
+        "SELECT order_id FROM broker_orders WHERE parent_order_id=?", (oid,)).fetchone()[0]
+    await h.ex.on_order_update(Order.model_validate(
+        {"orderId": cancel_id, "symbol": "496080", "side": "BUY", "status": "CANCEL_REJECTED"}))
+    assert h.state(iid) is IntentState.ACCEPTED
+    assert h.alerts("CANCEL_REJECTED") == 1
+
+
+def _reject_cancel_with_ack(h):
+    from toss_trader.models import OrderAck
+
+    async def cancel(order_id):
+        return OrderAck(orderId="C-" + order_id)  # 원주문은 그대로 PENDING
+
+    return cancel
+
+
+async def test_cancel_api_failure_restores_state(h):
+    from toss_trader.broker import ApiError
+
+    iid = h.intent(qty=2)
+    await h.ex.submit(h.approved(iid))
+
+    async def fail(order_id):
+        raise ApiError(422, "order-not-cancelable", "x")
+
+    h.paper.cancel_order = fail
+    await h.ex.cancel_intent(iid)
+    assert h.state(iid) is IntentState.ACCEPTED and h.alerts("CANCEL_FAILED") == 1
+
+
+async def test_event_before_cancel_ack_still_links_parent(h):
+    iid = h.intent(qty=2)
+    await h.ex.submit(h.approved(iid))
+    oid = next(iter(h.paper.orders))
+    from toss_trader.models import OrderAck
+
+    async def cancel(order_id):
+        # 취소 응답보다 취소 레코드 이벤트가 먼저 도착
+        await h.ex.on_order_update(Order.model_validate(
+            {"orderId": "C-early", "symbol": "496080", "side": "BUY", "status": "PENDING_CANCEL"}))
+        return OrderAck(orderId="C-early")
+
+    h.paper.cancel_order = cancel
+    await h.ex.cancel_intent(iid)
+    row = h.ledger.conn.execute("SELECT intent_id, parent_order_id FROM broker_orders WHERE order_id='C-early'").fetchone()
+    assert row == (iid, oid)
+
+
+async def test_no_resend_after_8_minutes(tmp_path):
+    h = Harness(tmp_path)
+    port = AlwaysUnknown(h.paper, h.clock, jump=timedelta(minutes=8, seconds=1))
+    h.ex.port = port
+    iid = h.intent()
+    assert await h.ex.submit(h.approved(iid)) is IntentState.ACCEPTED  # 조회 매칭으로 연결
+    assert port.calls == 1  # 8분이 지나 같은 키로 다시 보내지 않음
+
+
+async def test_resend_within_8_minutes(tmp_path):
+    h = Harness(tmp_path)
+    h.paper.lose_next_ack = True  # 접수 직후 응답 유실 → 즉시 재요청(8분 안)은 같은 주문을 돌려받는다
+    iid = h.intent()
+    assert await h.ex.submit(h.approved(iid)) is IntentState.ACCEPTED
+    assert len(h.paper.orders) == 1

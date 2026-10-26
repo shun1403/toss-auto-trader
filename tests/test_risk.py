@@ -330,3 +330,24 @@ def test_path_check_skips_deviation_and_dossier_but_limits_shape():
     r = evaluate(buy_req(qty=1, limit_price=18_300, path_check=True), ctx(kill_active=True), RISK)
     assert Reject.KILL_SWITCH in r.rejects  # 나머지 검사는 그대로
     assert Reject.PRICE_DEVIATION in evaluate(buy_req(qty=1, limit_price=18_300), ctx(), RISK).rejects
+
+
+def test_pct_limits_scale_with_peak_equity():
+    pct = RiskConfig(max_drawdown_pct=Decimal("10"), daily_realized_loss_limit_pct=Decimal("3"))
+    assert pct.drawdown_limit_krw(200_000) == 20_000 and pct.daily_loss_limit_krw(200_000) == 6_000
+    assert RISK.drawdown_limit_krw(200_000) == RISK.max_drawdown_krw  # 비율 미설정이면 고정 금액
+    big = dict(equity=185_000, peak_equity=200_000, strategy_cash=185_000)
+    assert evaluate(buy_req(), ctx(**big), pct).approved  # 낙폭 15,000 < 20,000
+    assert not evaluate(buy_req(), ctx(**big), RISK).approved  # 고정 5,000원이면 중지
+    r = evaluate(buy_req(), ctx(equity=180_000, peak_equity=200_000), pct)
+    assert Reject.DRAWDOWN in r.rejects
+    assert Reject.DAILY_LOSS in evaluate(buy_req(), ctx(realized_pnl_today=-3_000), pct).rejects
+    assert evaluate(buy_req(), ctx(realized_pnl_today=-2_999), pct).approved
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "51"])
+def test_pct_limit_range_validated(bad):
+    with pytest.raises(ValueError):
+        RiskConfig(max_drawdown_pct=Decimal(bad))
+    with pytest.raises(ValueError):
+        RiskConfig(daily_realized_loss_limit_pct=Decimal(bad))

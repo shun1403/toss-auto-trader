@@ -226,7 +226,7 @@ def run_backtest(
             warnings=[], trading_suspended=False, liquidation_trading=False,
             position_qty=qty, avg_cost=Decimal(cost_basis) / qty if qty else None,
             buy_budget=max(cash - risk.cash_reserve_krw, 0), commission_rate=commission_rate,
-            recent_forecast_q90=q90_hist,
+            recent_forecast_q90=q90_hist, equity=cash + qty * close,
         )
         d = decide(inp, cfg)
         res.decisions.append((t, d.decision.value, tuple(d.reason_codes)))
@@ -243,9 +243,9 @@ def run_backtest(
         equity = cash + qty * close
         res.equity_curve.append((t, equity))
         peak = max(peak, equity)
-        if peak - equity >= risk.max_drawdown_krw:
+        if peak - equity >= risk.drawdown_limit_krw(peak):
             res.drawdown_halt_days += 1
-        if realized_by_day.get(t, 0) <= -risk.daily_realized_loss_limit_krw:
+        if realized_by_day.get(t, 0) <= -risk.daily_loss_limit_krw(peak):
             res.daily_loss_halt_days += 1
 
     if entry is not None:
@@ -346,6 +346,7 @@ def write_report(
     warmup: int = 260,
     notes: list[str] | None = None,
     force: bool = False,
+    start: date | None = None,
 ) -> Path:
     out_dir = Path(reports_dir) / "backtest"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -355,7 +356,7 @@ def write_report(
             f"전략 v{cfg.version}의 검증 구간은 이미 평가했다({lock.read_text(encoding='utf-8').strip()}). "
             "기준을 바꿨다면 새 전략 버전으로 올리고, 꼭 재평가해야 하면 --force(보고서에 기록됨)"
         )
-    days = [b.date for b in data.bars][warmup:]
+    days = analysis_days(data, warmup, start)
     dev, val = split_periods(days)
     abl = run_ablation(data, cfg, risk, start=dev[0], end=dev[-1], commission_rate=commission_rate)
     dev_res = run_backtest(data, cfg, risk, start=dev[0], end=dev[-1], commission_rate=commission_rate)
@@ -370,6 +371,7 @@ def write_report(
         f"- 대상: {data.symbol} · 수수료율 {commission_rate} · 초기금 {risk.initial_capital_krw:,}원 · "
         f"예비금 {risk.cash_reserve_krw:,}원",
         f"- 개발 구간: {dev[0]} ~ {dev[-1]} ({len(dev)}일) / 검증 구간: {val[0]} ~ {val[-1]} ({len(val)}일)",
+        f"- 데이터 시작일: {data_availability(data)}",
         "- 판단은 종가 근사 + 슬리피지 1틱, 뉴스(V1)는 제외, 손실 한도 중지는 미적용(발동일 수만 집계)",
     ]
     if force and lock.exists():
@@ -390,6 +392,8 @@ def write_report(
         f"손실 한도가 적용됐다면: 최고점 대비 손실 중지 발동 {vm['drawdown_halt_days']}일, "
         f"일일 손실 중지 발동 {vm['daily_loss_halt_days']}일 (검증 구간)",
         "",
+        *analysis_lines("개발 구간", data, dev_res, dev[0], dev[-1]),
+        *analysis_lines("검증 구간", data, val_res, val[0], val[-1]),
         "## 근거별 비교 (개발 구간)",
         "",
         _HEADER,
@@ -418,6 +422,237 @@ def write_report(
     path.write_text("\n".join(lines), encoding="utf-8")
     lock.write_text(f"{datetime.now(KST).isoformat(timespec='seconds')} 검증 {'합격' if ok else '불합격'}",
                     encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------- 구간·손실 원인 분석
+
+
+def data_availability(data: BacktestData) -> str:
+    def first(rows):
+        return rows[0].date.isoformat() if rows else "없음"
+
+    return (f"가격 {first(data.bars)} · KOSPI {first(data.kospi)} · 수급 {first(data.flows)} · "
+            f"SPY {first(data.spy)}")
+
+
+def analysis_days(data: BacktestData, warmup: int, start: date | None) -> list[date]:
+    """평가할 날짜. `start`가 있으면 그날부터(지표 계산용 과거 데이터는 그 이전 것을 쓴다)."""
+    days = [b.date for b in data.bars][warmup:]
+    if start is not None:
+        days = [d for d in days if d >= start]
+    if len(days) < 30:
+        raise ValueError(f"평가할 날짜가 너무 적다: {len(days)}일")
+    return days
+
+
+def auto_start(data: BacktestData, warmup: int) -> date:
+    """KOSPI·수급·SPY가 모두 있고, 그 뒤로 지표 계산에 필요한 기간(warmup 거래일)이 지난 첫날.
+
+    지표 데이터가 없는 구간에서는 시장 흐름(L2)이 '데이터 없음'으로 매수를 막으므로, 근거별 비교가 공정하려면
+    모든 입력이 갖춰진 뒤부터 평가해야 한다.
+    """
+    firsts = [rows[0].date for rows in (data.kospi, data.flows, data.spy) if rows]
+    begin = max(firsts) if firsts else data.bars[0].date
+    later = [b.date for b in data.bars if b.date >= begin]
+    return later[min(warmup, len(later) - 1)]
+
+
+def buy_and_hold(data: BacktestData, start: date, end: date) -> dict[str, float]:
+    closes = [float(b.close) for b in data.bars if start <= b.date <= end]
+    if len(closes) < 2:
+        return {"return_pct": 0.0, "max_drawdown_pct": 0.0}
+    return {"return_pct": round((closes[-1] / closes[0] - 1) * 100, 2),
+            "max_drawdown_pct": round(max_drawdown_pct(closes), 2)}
+
+
+def yearly_breakdown(res: BacktestResult) -> list[dict[str, Any]]:
+    out = []
+    by_year: dict[int, list[tuple[date, int]]] = {}
+    for d, e in res.equity_curve:
+        by_year.setdefault(d.year, []).append((d, e))
+    prev_end = res.initial
+    for year in sorted(by_year):
+        pts = by_year[year]
+        trips = [t for t in res.round_trips if t.exit_date.year == year]
+        end = pts[-1][1]
+        out.append({
+            "year": year,
+            "return_pct": round((end / prev_end - 1) * 100, 2) if prev_end else 0.0,
+            "max_drawdown_pct": round(max_drawdown_pct([prev_end] + [e for _, e in pts]), 2),
+            "trips": len(trips),
+            "wins": sum(1 for t in trips if t.pnl > 0),
+            "pnl": sum(t.pnl for t in trips),
+        })
+        prev_end = end
+    return out
+
+
+def exit_reason_stats(res: BacktestResult) -> list[dict[str, Any]]:
+    stats: dict[str, dict[str, Any]] = {}
+    for t in res.round_trips:
+        key = t.exit_reason.split(",")[0] or "?"
+        s = stats.setdefault(key, {"reason": key, "count": 0, "pnl": 0, "losses": 0})
+        s["count"] += 1
+        s["pnl"] += t.pnl
+        s["losses"] += t.pnl <= 0
+    return sorted(stats.values(), key=lambda s: s["pnl"])
+
+
+def drawdown_episodes(res: BacktestResult, top: int = 3) -> list[dict[str, Any]]:
+    """가장 깊었던 낙폭 구간: 고점일 → 저점일 → 회복일(없으면 None)."""
+    eps: list[dict[str, Any]] = []
+    peak_d, peak_v = None, None
+    trough_d, trough_v = None, None
+    for d, e in res.equity_curve:
+        if peak_v is None or e >= peak_v:
+            if peak_v is not None and trough_v is not None and trough_v < peak_v:
+                eps.append({"peak": peak_d, "trough": trough_d, "recovered": d,
+                            "depth_pct": round((peak_v - trough_v) / peak_v * 100, 2)})
+            peak_d, peak_v, trough_d, trough_v = d, e, None, None
+        elif trough_v is None or e < trough_v:
+            trough_d, trough_v = d, e
+    if peak_v is not None and trough_v is not None and trough_v < peak_v:
+        eps.append({"peak": peak_d, "trough": trough_d, "recovered": None,
+                    "depth_pct": round((peak_v - trough_v) / peak_v * 100, 2)})
+    return sorted(eps, key=lambda x: -x["depth_pct"])[:top]
+
+
+def time_in_market_pct(res: BacktestResult) -> float:
+    if not res.equity_curve:
+        return 0.0
+    held = sum((t.exit_date - t.entry_date).days for t in res.round_trips)
+    span = (res.equity_curve[-1][0] - res.equity_curve[0][0]).days or 1
+    return round(min(held / span, 1.0) * 100, 1)
+
+
+def analysis_lines(title: str, data: BacktestData, res: BacktestResult, start: date, end: date) -> list[str]:
+    m = res.metrics()
+    bh = buy_and_hold(data, start, end)
+    lines = [
+        f"## 손실 원인 분석 — {title}",
+        "",
+        f"- 전략: 수익률 {m['return_pct']}% · 최대 낙폭 {m['max_drawdown_pct']}% · 보유 기간 비중 "
+        f"{time_in_market_pct(res)}%",
+        f"- 같은 기간 매수 후 보유: 수익률 {bh['return_pct']}% · 최대 낙폭 {bh['max_drawdown_pct']}%",
+        "",
+        "| 연도 | 수익률 | 연중 최대 낙폭 | 왕복 거래 | 이익 거래 | 확정손익(원) |",
+        "|---|---|---|---|---|---|",
+    ]
+    for y in yearly_breakdown(res):
+        lines.append(f"| {y['year']} | {y['return_pct']}% | {y['max_drawdown_pct']}% | {y['trips']} | {y['wins']} | "
+                     f"{y['pnl']:,} |")
+    lines += ["", "| 청산 사유 | 횟수 | 손실 거래 | 손익 합계(원) |", "|---|---|---|---|"]
+    for e in exit_reason_stats(res):
+        lines.append(f"| {e['reason']} | {e['count']} | {e['losses']} | {e['pnl']:,} |")
+    lines += ["", "가장 깊었던 낙폭 구간:", ""]
+    for ep in drawdown_episodes(res):
+        lines.append(f"- {ep['peak']} 고점 → {ep['trough']} 저점 −{ep['depth_pct']}% → "
+                     f"{ep['recovered'] or '아직 회복 못 함'}")
+    worst = sorted(res.round_trips, key=lambda t: t.pnl)[:5]
+    if worst:
+        lines += ["", "손실이 컸던 거래 5건:", ""]
+        for t in worst:
+            lines.append(f"- {t.entry_date} 매수 {t.entry_price:,} → {t.exit_date} 매도 {t.exit_price:,} "
+                         f"({t.qty}주, {t.pnl:,}원, {t.exit_reason})")
+    lines.append("")
+    return lines
+
+
+# ---------------------------------------------------------------- 개발 구간 파라미터 탐색
+
+DEFAULT_GRID: dict[str, list[Any]] = {
+    "exit.stop_loss_pct": ["3", "5", "7"],
+    "trend.ma_short": [10, 20],
+    "trend.ma_long": [60, 120],
+    "sizing.max_position_pct": ["50", "100"],
+}
+
+
+def apply_params(cfg: StrategyConfig, params: dict[str, Any]) -> StrategyConfig:
+    """'section.field' 형태의 값을 전략 설정에 덮어쓴다(검증 포함)."""
+    data = cfg.model_dump()
+    for path, value in params.items():
+        node = data
+        parts = path.split(".")
+        for p in parts[:-1]:
+            node = node[p]
+        if parts[-1] not in node:
+            raise KeyError(f"알 수 없는 설정: {path}")
+        node[parts[-1]] = value
+    return StrategyConfig.model_validate(data)
+
+
+@dataclass
+class SweepRow:
+    params: dict[str, Any]
+    metrics: dict[str, Any]
+
+    @property
+    def passes(self) -> bool:
+        return passes(self.metrics)
+
+
+def run_sweep(
+    data: BacktestData, base: StrategyConfig, risk: RiskConfig, *, grid: dict[str, list[Any]], start: date, end: date,
+    commission_rate: Decimal,
+) -> list[SweepRow]:
+    import itertools
+
+    keys = list(grid)
+    rows = []
+    for combo in itertools.product(*(grid[k] for k in keys)):
+        params = dict(zip(keys, combo))
+        try:
+            cfg = apply_params(base, params)
+        except ValueError:
+            continue  # 예: ma_short ≥ ma_long 같은 조합은 건너뜀
+        if cfg.trend.ma_short >= cfg.trend.ma_long:
+            continue
+        res = run_backtest(data, cfg, risk, start=start, end=end, commission_rate=commission_rate)
+        rows.append(SweepRow(params, res.metrics()))
+    # 기준 통과 우선, 그다음 낙폭 대비 수익(수익률 ÷ 최대 낙폭)이 큰 순
+    rows.sort(key=lambda r: (not r.passes, -(r.metrics["return_pct"] / max(r.metrics["max_drawdown_pct"], 0.5))))
+    return rows
+
+
+def write_sweep_report(
+    data: BacktestData, base: StrategyConfig, risk: RiskConfig, reports_dir: Path, *, commission_rate: Decimal,
+    warmup: int = 260, start: date | None = None, grid: dict[str, list[Any]] | None = None,
+) -> Path:
+    """개발 구간에서만 조합을 비교한다. 검증 구간은 건드리지 않는다(잠금도 쓰지 않음)."""
+    days = analysis_days(data, warmup, start)
+    dev, val = split_periods(days)
+    grid = grid or DEFAULT_GRID
+    rows = run_sweep(data, base, risk, grid=grid, start=dev[0], end=dev[-1], commission_rate=commission_rate)
+    bh = buy_and_hold(data, dev[0], dev[-1])
+    lines = [
+        f"# 개발 구간 파라미터 탐색 — 기준 전략 v{base.version}",
+        "",
+        f"- 생성: {datetime.now(KST).isoformat(timespec='seconds')}",
+        f"- 개발 구간만 사용: {dev[0]} ~ {dev[-1]} ({len(dev)}일). 검증 구간({val[0]} ~ {val[-1]})은 평가하지 않음",
+        f"- 데이터 시작일: {data_availability(data)}",
+        f"- 같은 기간 매수 후 보유: 수익률 {bh['return_pct']}% · 최대 낙폭 {bh['max_drawdown_pct']}%",
+        f"- 조합 {len(rows)}개 · 기준(손익 > 0, 최대 낙폭 < {PASS_MAX_MDD_PCT:.0f}%, 왕복 {PASS_MIN_TRIPS}회+) "
+        f"통과 {sum(r.passes for r in rows)}개",
+        "",
+        "> 고르는 법: 1등 하나가 아니라 **이웃 조합들도 함께 괜찮은 영역**의 값을 고른다(과적합 방지).",
+        "> 고른 값으로 `config\\strategy.toml`을 고치고 `version`을 올린 뒤 `scripts\\backtest.py`로 검증 구간을 **한 번** 평가한다.",
+        "",
+        "| 기준 | " + " | ".join(grid) + " | 수익률 | 최대 낙폭 | 왕복 | 승률 | PF |",
+        "|---|" + "---|" * len(grid) + "---|---|---|---|---|",
+    ]
+    for r in rows:
+        m = r.metrics
+        lines.append(
+            f"| {'✅' if r.passes else '·'} | " + " | ".join(str(r.params[k]) for k in grid)
+            + f" | {m['return_pct']}% | {m['max_drawdown_pct']}% | {m['round_trips']} | "
+            f"{m['win_rate'] if m['win_rate'] is not None else '-'} | {m['profit_factor'] or '-'} |"
+        )
+    out_dir = Path(reports_dir) / "backtest"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"sweep-{base.version}-{datetime.now(KST):%Y%m%d-%H%M}.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 

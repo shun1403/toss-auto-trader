@@ -18,3 +18,8 @@ trading_window_end = 15:15:00
 limit_price_max_deviation_pct = "1.0"
 insight_max_age_min = 30
 max_order_attempts_per_minute = 3
+
+# 비율 한도(선택). 주석을 풀면 위의 금액 한도 대신 '최고점 평가자산 × 비율'을 쓴다.
+# 바꾸면 전략 버전을 올리고 백테스트부터 다시 검증한다.
+# max_drawdown_pct = "5"
+# daily_realized_loss_limit_pct = "2"

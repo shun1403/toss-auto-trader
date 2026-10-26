@@ -300,3 +300,20 @@ def test_dossier_json_roundtrip_and_save(tmp_path):
     save_dossier(ledger, decide(held(), CFG), tmp_path / "reports")  # 같은 날 두 번째 카드는 이어 붙임
     md = (tmp_path / "reports" / "evidence" / "20261103.md").read_text(encoding="utf-8")
     assert md.count("[근거 카드]") == 2
+
+
+def test_sizing_caps_position_by_equity():
+    half = CFG.model_copy(update={"sizing": CFG.sizing.model_copy(update={"max_position_pct": Decimal("50")})})
+    assert decide(inputs(), CFG).qty == 3  # 100%: 예산 80,000원 → 3주
+    assert decide(inputs(equity=100_000), half).qty == 1  # 50,000원 → 1주
+    assert decide(inputs(equity=None), half).qty == 3  # 평가금액을 모르면 예산 기준
+    d = decide(inputs(equity=40_000), half)
+    assert d.decision is Decision.HOLD and "QTY_ZERO" in d.reason_codes
+
+
+@pytest.mark.parametrize("bad", ["0", "101"])
+def test_sizing_range_validated(bad):
+    from toss_trader.config import Sizing
+
+    with pytest.raises(ValueError):
+        Sizing(max_position_pct=Decimal(bad))

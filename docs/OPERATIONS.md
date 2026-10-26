@@ -30,6 +30,8 @@
 - 손실 한도 중지
   - 일일 확정손실 2,000원 → HALT_BUY_TODAY(다음 날 자동 해제)
   - 최고점 대비 5,000원 → HALT_ALL(`resume --confirm` 필요)
+  - `config\risk.toml`에 `max_drawdown_pct`·`daily_realized_loss_limit_pct`를 넣으면 금액 대신
+    '최고점 평가자산 × 비율'로 바뀐다(계좌가 커져도 같은 비율). 바꾸면 전략 버전을 올리고 백테스트부터 다시 한다
   - **손실을 만회하려고 한도를 올리지 않는다.**
 
 ## 3. 실거래 활성화 (`LIVE_ARMED`)
@@ -84,6 +86,9 @@
 ## 9. 근거 활성화 절차 (shadow → active)
 
 1. 백테스트: `scripts\backfill.py` → `scripts\backtest.py` → `reports\backtest\<버전>.md`의 근거별 비교 확인
+   - 기준값(손절·이평·비중·손실 한도)을 고를 때는 먼저 `scripts\backtest.py --start auto --sweep`으로
+     **개발 구간에서만** 조합을 비교한다(검증 구간·잠금 파일은 건드리지 않음). 값을 정한 뒤 버전을 올리고
+     `scripts\backtest.py --start auto`로 검증 구간을 한 번 평가한다
 2. L3(Timestral)는 롤링 예측(`backtest.py --emit-forecast-inputs` → `forecast\rolling.py`)의 80% 구간 적중률 70~90%,
    검증 구간 개선, 페이퍼 전진 적중률(`evidence_review.py`) 세 조건을 모두 충족해야 한다
 3. 충족하면 `config\strategy.toml`에서 `status = "active"`로 바꾸고 **`version`을 올린다**(새 전략 버전)

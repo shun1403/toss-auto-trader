@@ -184,6 +184,7 @@ class TraderApp:
         self.name = name or self.symbol
         pos = self.ledger.position(self.symbol)
         budget = await self._buy_budget()
+        equity, _ = self._update_equity(quote.price if not quote.stale else None, now.date())
         return EvidenceInputs(
             now=now, symbol=self.symbol, name=self.name, quote=quote, best_ask=ask, best_bid=bid,
             market=read_insight(self.paths.insights_dir, "market", now.date(), now=now,
@@ -201,6 +202,7 @@ class TraderApp:
             buy_budget=budget,
             commission_rate=self.commission,
             recent_forecast_q90=self._recent_q90(),
+            equity=equity,
         )
 
     def _events(self, day: date) -> EventCheck:

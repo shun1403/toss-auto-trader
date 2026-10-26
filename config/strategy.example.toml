@@ -53,6 +53,9 @@ exit_below_ma_short = true
 forecast_exit_status = "shadow"
 forecast_exit_consecutive_days = 2
 
+[sizing]                # 비중 상한: 한 번에 사는 금액 ≤ 평가자산 × 비율 (100이면 예산 전부)
+max_position_pct = "100"
+
 [freshness]             # 분석 결과 유효시간(분). 예측은 risk.toml의 insight_max_age_min(30)
 market_max_age_min = 45   # market_job 14:30 → 15:00 판단
 news_max_age_min = 60     # news_job 14:25 → 15:00 판단

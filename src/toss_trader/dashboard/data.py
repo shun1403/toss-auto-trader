@@ -136,8 +136,8 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
         "money": {
             "initial": ledger.initial_capital(), "strategy_cash": cash, "equity": equity, "equity_basis": equity_basis,
             "peak": peak,
-            "drawdown": peak - equity, "drawdown_limit": risk.max_drawdown_krw,
-            "realized_today": ledger.realized_pnl_net_on(today), "daily_loss_limit": risk.daily_realized_loss_limit_krw,
+            "drawdown": peak - equity, "drawdown_limit": risk.drawdown_limit_krw(peak),
+            "realized_today": ledger.realized_pnl_net_on(today), "daily_loss_limit": risk.daily_loss_limit_krw(peak),
             "cash_reserve": risk.cash_reserve_krw, "total_costs": ledger.total_costs_krw(),
         },
         "positions": [

@@ -194,3 +194,136 @@ def test_backtest_script_end_to_end(tmp_path):
     assert n == 8 and len(list((tmp_path / "fi").glob("*.json"))) == 8
     path = write_report(data, CFG, RISK, tmp_path / "reports", commission_rate=RATE, notes=notes)
     assert "KODEX 200" in path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- v1.1.0 분석 도구
+
+
+def test_report_includes_loss_analysis_and_buy_and_hold(tmp_path):
+    data = make_data(wave(700))
+    text = write_report(data, CFG, RISK, tmp_path, commission_rate=RATE).read_text(encoding="utf-8")
+    assert "손실 원인 분석 — 개발 구간" in text and "손실 원인 분석 — 검증 구간" in text
+    assert "매수 후 보유" in text and "| 연도 |" in text and "| 청산 사유 |" in text
+    assert "데이터 시작일: 가격 2022-01-03 · KOSPI 2022-01-03" in text
+
+
+def test_yearly_breakdown_and_exit_reasons_add_up():
+    from toss_trader.backtest import exit_reason_stats, yearly_breakdown
+
+    data = make_data(wave(700))
+    days = [b.date for b in data.bars]
+    res = run_backtest(data, CFG, RISK, start=days[260], end=days[-1], commission_rate=RATE)
+    years = yearly_breakdown(res)
+    assert [y["year"] for y in years] == sorted({d.year for d, _ in res.equity_curve})
+    assert sum(y["trips"] for y in years) == len(res.round_trips)
+    # 연도별 수익률을 이어 붙이면 전체 수익률
+    total = 1.0
+    for y in years:
+        total *= 1 + y["return_pct"] / 100
+    assert (total - 1) * 100 == pytest.approx(res.metrics()["return_pct"], abs=0.1)
+    reasons = exit_reason_stats(res)
+    assert sum(r["count"] for r in reasons) == len(res.round_trips)
+    assert sum(r["pnl"] for r in reasons) == sum(t.pnl for t in res.round_trips)
+
+
+def test_drawdown_episodes_and_time_in_market():
+    from toss_trader.backtest import BacktestResult, drawdown_episodes, time_in_market_pct
+
+    d = trading_days(8)
+    res = BacktestResult(initial=100, equity_curve=list(zip(d, [100, 110, 99, 112, 112, 100, 90, 95])))
+    eps = drawdown_episodes(res)
+    assert eps[0] == {"peak": d[4], "trough": d[6], "recovered": None, "depth_pct": pytest.approx(19.64, abs=0.01)}
+    assert eps[1]["peak"] == d[1] and eps[1]["recovered"] == d[3] and eps[1]["depth_pct"] == 10.0
+    assert time_in_market_pct(res) == 0.0
+    assert time_in_market_pct(BacktestResult(initial=1)) == 0.0
+
+
+def test_buy_and_hold():
+    from toss_trader.backtest import buy_and_hold
+
+    data = make_data([100, 120, 90, 130], n=4)
+    d = [b.date for b in data.bars]
+    bh = buy_and_hold(data, d[0], d[-1])
+    assert bh["return_pct"] == pytest.approx(30.0) and bh["max_drawdown_pct"] == pytest.approx(25.0)
+    assert buy_and_hold(data, d[0], d[0]) == {"return_pct": 0.0, "max_drawdown_pct": 0.0}
+
+
+def test_auto_start_waits_for_all_inputs_plus_warmup():
+    from toss_trader.backtest import analysis_days, auto_start
+
+    data = make_data(wave(700))
+    days = [b.date for b in data.bars]
+    data.kospi = data.kospi[100:]  # 지수가 늦게 시작
+    data.flows = data.flows[150:]  # 수급은 더 늦게
+    assert auto_start(data, 260) == days[150 + 260]
+    got = analysis_days(data, 260, auto_start(data, 260))
+    assert got[0] == days[410] and got[-1] == days[-1]
+    with pytest.raises(ValueError):
+        analysis_days(data, 260, days[-5])
+
+
+def test_report_with_start_evaluates_only_later_days(tmp_path):
+    data = make_data(wave(700))
+    days = [b.date for b in data.bars]
+    text = write_report(data, CFG, RISK, tmp_path, commission_rate=RATE, start=days[400]).read_text(encoding="utf-8")
+    assert f"개발 구간: {days[400]}" in text
+
+
+def test_apply_params_validates():
+    from toss_trader.backtest import apply_params
+
+    cfg = apply_params(CFG, {"exit.stop_loss_pct": "5", "sizing.max_position_pct": "50"})
+    assert cfg.exit.stop_loss_pct == Decimal("5") and cfg.sizing.max_position_pct == Decimal("50")
+    assert CFG.exit.stop_loss_pct == Decimal("3.0")  # 원본은 그대로
+    with pytest.raises(KeyError):
+        apply_params(CFG, {"exit.no_such": 1})
+
+
+def test_sweep_uses_dev_only_and_never_locks(tmp_path):
+    from toss_trader.backtest import write_sweep_report
+
+    data = make_data(wave(700))
+    grid = {"exit.stop_loss_pct": ["3", "5"], "trend.ma_short": [20, 60], "trend.ma_long": [60]}
+    path = write_sweep_report(data, CFG, RISK, tmp_path, commission_rate=RATE, grid=grid)
+    text = path.read_text(encoding="utf-8")
+    assert "개발 구간만 사용" in text and "과적합" in text
+    assert text.count("\n| ✅ |") + text.count("\n| · |") == 2  # ma_short ≥ ma_long 조합은 제외
+    assert not list((tmp_path / "backtest").glob(".validation-*.lock"))
+    # 탐색 후에도 검증 평가는 그대로 1회 가능
+    write_report(data, CFG, RISK, tmp_path, commission_rate=RATE)
+
+
+def test_sweep_results_use_dev_period_only():
+    from toss_trader.backtest import run_sweep
+
+    closes = wave(700)
+    data = make_data(closes)
+    days = [b.date for b in data.bars]
+    dev, _ = split_periods(days[260:])
+    a = run_sweep(data, CFG, RISK, grid={"exit.stop_loss_pct": ["3"]}, start=dev[0], end=dev[-1], commission_rate=RATE)
+    tampered = make_data(closes[: 260 + len(dev)] + [c * 0.3 for c in closes[260 + len(dev):]])
+    b = run_sweep(tampered, CFG, RISK, grid={"exit.stop_loss_pct": ["3"]}, start=dev[0], end=dev[-1],
+                  commission_rate=RATE)
+    assert a[0].metrics == b[0].metrics
+
+
+def test_smaller_position_reduces_drawdown():
+    from toss_trader.backtest import apply_params
+
+    data = make_data(wave(700, amp=0.25))
+    days = [b.date for b in data.bars]
+    full = run_backtest(data, CFG, RISK, start=days[260], end=days[-1], commission_rate=RATE).metrics()
+    half_cfg = apply_params(CFG, {"sizing.max_position_pct": "50"})
+    half = run_backtest(data, half_cfg, RISK, start=days[260], end=days[-1], commission_rate=RATE).metrics()
+    assert half["round_trips"] > 0
+    assert half["max_drawdown_pct"] < full["max_drawdown_pct"]
+
+
+def test_pct_drawdown_limit_counts_relative_to_peak():
+    data = make_data(wave(700, amp=0.25))
+    days = [b.date for b in data.bars]
+    fixed = run_backtest(data, CFG, RISK, start=days[260], end=days[-1], commission_rate=RATE)
+    loose = RISK.model_copy(update={"max_drawdown_pct": Decimal("50")})
+    pct = run_backtest(data, CFG, loose, start=days[260], end=days[-1], commission_rate=RATE)
+    assert pct.drawdown_halt_days <= fixed.drawdown_halt_days
+    assert pct.drawdown_halt_days == 0
