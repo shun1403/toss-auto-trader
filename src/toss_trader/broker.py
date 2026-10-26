@@ -48,6 +48,8 @@ log = get_logger(__name__)
 KST = ZoneInfo("Asia/Seoul")
 
 MAX_RETRIES = 3
+ORDER_CURSOR_PARAM = "cursor"  # GET /orders 다음 페이지 요청 파라미터 (응답의 nextCursor 값을 넘긴다)
+ORDER_PAGES_MAX = 50
 BACKOFF_BASE_SEC = 0.5
 MAX_RETRY_AFTER_SEC = 30.0
 
@@ -474,8 +476,34 @@ class TossClient:
     # ------------------------------------------------------------ 주문 조회 (생성·취소는 Task 12)
 
     async def list_orders(self, status: str = "OPEN", **params: Any) -> list[Order]:
-        data = await self.request("GET", "/api/v1/orders", params={"status": status, **params}, account=True)
-        return TypeAdapter(list[Order]).validate_python(_as_list(data, "orders", "items"))
+        """주문 목록. 한 번에 20건씩 오므로 `nextCursor`가 없을 때까지 모두 읽는다.
+
+        서버가 커서 파라미터를 무시해 같은 페이지를 다시 주는 경우(파라미터 이름 불일치 등)를 감지해
+        무한 반복하지 않고 경고를 남긴다.
+        """
+        orders: dict[str, Order] = {}
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(ORDER_PAGES_MAX):
+            query = {"status": status, **params}
+            if cursor:
+                query[ORDER_CURSOR_PARAM] = cursor
+            data = await self.request("GET", "/api/v1/orders", params=query, account=True)
+            page = TypeAdapter(list[Order]).validate_python(_as_list(data, "orders", "items", "records"))
+            new = [o for o in page if o.order_id not in orders]
+            for o in page:
+                orders[o.order_id] = o
+            nxt = data.get("nextCursor") if isinstance(data, dict) else None
+            if not nxt:
+                break
+            if nxt in seen_cursors or (page and not new):
+                log.warning("orders_pagination_stuck", status=status, pages=len(seen_cursors) + 1)
+                break
+            seen_cursors.add(nxt)
+            cursor = nxt
+        else:
+            log.warning("orders_pagination_limit", status=status, pages=ORDER_PAGES_MAX)
+        return list(orders.values())
 
     async def get_order(self, order_id: str) -> Order:
         return Order.model_validate(await self.request("GET", f"/api/v1/orders/{order_id}", account=True))

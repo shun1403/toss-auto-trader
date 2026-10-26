@@ -327,3 +327,27 @@ def test_unfilled_order_with_null_fees_validates():
             "filledQuantity": "0", "averageFilledPrice": None, "filledAmount": None, "commission": None, "tax": None,
             "filledAt": None, "settlementDate": None}})
     assert o.execution.commission == 0 and o.execution.tax == 0 and o.execution.filled_quantity == 0
+
+
+async def test_list_orders_follows_next_cursor(env, token_route, base_url):
+    client, _ = env
+    pages = {
+        None: {"orders": [{"orderId": f"o{i}", "status": "FILLED"} for i in range(20)], "nextCursor": "c1"},
+        "c1": {"orders": [{"orderId": f"o{i}", "status": "FILLED"} for i in range(20, 40)], "nextCursor": "c2"},
+        "c2": {"orders": [{"orderId": "o40", "status": "CANCELED"}], "nextCursor": None},
+    }
+    route = token_route.get(f"{base_url}/api/v1/orders").mock(
+        side_effect=lambda r: httpx.Response(200, json={"result": pages[r.url.params.get("cursor")]}))
+    orders = await client.list_orders("CLOSED", **{"from": "2026-11-03"})
+    assert [o.order_id for o in orders] == [f"o{i}" for i in range(41)]
+    assert route.call_count == 3
+    assert route.calls[1].request.url.params["from"] == "2026-11-03"
+
+
+async def test_list_orders_stops_when_server_ignores_cursor(env, token_route, base_url):
+    client, _ = env
+    # 커서 파라미터를 무시하고 같은 첫 페이지를 계속 주는 서버 → 무한 반복하지 않는다
+    route = token_route.get(f"{base_url}/api/v1/orders").mock(return_value=httpx.Response(200, json={"result": {
+        "orders": [{"orderId": "o1", "status": "PENDING"}], "nextCursor": "same"}}))
+    orders = await client.list_orders("OPEN")
+    assert [o.order_id for o in orders] == ["o1"] and route.call_count == 2

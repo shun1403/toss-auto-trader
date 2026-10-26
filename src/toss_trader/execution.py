@@ -36,7 +36,9 @@ from toss_trader.risk import ApprovedOrder, HaltState, is_genuine
 log = get_logger(__name__)
 KST = ZoneInfo("Asia/Seoul")
 
-IDEMPOTENCY_WINDOW = timedelta(minutes=10)
+# 서버의 clientOrderId 멱등 키는 10분 뒤 만료된다. 경계 시점에 같은 키로 재전송하면 새 주문이 될 수 있으므로
+# 재요청은 8분 안에서만 한다(2분 여유). 그 뒤에는 재주문하지 않고 조회로만 판단한다.
+IDEMPOTENCY_WINDOW = timedelta(minutes=8)
 IN_PROGRESS_RETRY_SEC = 3.0
 IN_PROGRESS_RETRIES = 3
 MATCH_WINDOW = timedelta(minutes=2)
@@ -246,7 +248,7 @@ class Executor:
         assert row is not None
         submitted = datetime.fromisoformat(row["submitted_at"])
         payload = build_payload(row)
-        if self._now() - submitted < IDEMPOTENCY_WINDOW:
+        if self._now() - submitted < IDEMPOTENCY_WINDOW:  # 8분 이내만 같은 키 재요청
             for attempt in range(IN_PROGRESS_RETRIES + 1):
                 try:
                     ack = await self.port.place_order(payload)  # 같은 키·같은 payload → 기존 결과 반환
@@ -296,7 +298,9 @@ class Executor:
 
     # ------------------------------------------------------------ 주문 이벤트·재동기화
 
-    async def on_order_update(self, order: Order) -> None:
+    async def on_order_update(self, order: Order, *, restore_from_canceling: bool = False) -> None:
+        """주문 이벤트·조회 결과 반영. `restore_from_canceling`은 취소가 거부·실패해 원주문이 아직 살아 있을 때
+        CANCELING에서 원래 상태(접수·부분 체결)로 되돌리기 위해 쓴다."""
         now = self._now().isoformat()
         c = self.ledger.conn
         intent_id = self._intent_for(order)
@@ -320,20 +324,33 @@ class Executor:
         if status == OrderStatus.REPLACED:
             return  # 새 orderId가 originalOrderId로 같은 intent에 이어진다
         if status in (OrderStatus.CANCEL_REJECTED, OrderStatus.REPLACE_REJECTED):
-            self._alert("WARN", status, f"order={order.order_id}")
-            if order.parent_order_id:
-                await self.on_order_update(await self.port.get_order(order.parent_order_id))
+            parent = self._parent_of(order)
+            self._alert("WARN", status, f"order={order.order_id} 원주문={parent or '모름'}")
+            if parent:
+                await self.on_order_update(await self.port.get_order(parent), restore_from_canceling=True)
             return
         new_state = STATUS_MAP[status]
         cur = IntentState(self.intent(intent_id)["state"])  # type: ignore[index]
         if cur in TERMINAL and cur is not IntentState.NOT_SUBMITTED:
             return
-        if cur is IntentState.CANCELING and new_state in (IntentState.ACCEPTED, IntentState.PARTIALLY_FILLED):
+        if (
+            cur is IntentState.CANCELING
+            and new_state in (IntentState.ACCEPTED, IntentState.PARTIALLY_FILLED)
+            and not restore_from_canceling
+        ):
             return
         if new_state is not cur:
             self.set_state(intent_id, new_state)
             if new_state in (IntentState.FILLED, IntentState.CANCELED, IntentState.REJECTED):
                 self._alert("INFO", f"ORDER_{new_state.value}", f"intent={intent_id[:8]} order={order.order_id}")
+
+    def _parent_of(self, order: Order) -> str | None:
+        """원주문 번호. 토스 응답에는 이 필드가 없으므로 취소 요청 때 원장에 기록해 둔 값을 쓴다."""
+        if order.parent_order_id:
+            return order.parent_order_id
+        row = self.ledger.conn.execute(
+            "SELECT parent_order_id FROM broker_orders WHERE order_id=?", (order.order_id,)).fetchone()
+        return row[0] if row and row[0] else None
 
     def _intent_for(self, order: Order) -> str | None:
         c = self.ledger.conn
@@ -391,11 +408,15 @@ class Executor:
                 ack = await self.port.cancel_order(oid)
             except ApiError as e:
                 self._alert("WARN", "CANCEL_FAILED", f"order={oid} {e.code}")
-                await self.on_order_update(await self.port.get_order(oid))
+                await self.on_order_update(await self.port.get_order(oid), restore_from_canceling=True)
                 continue
+            # 취소 응답의 새 orderId에 원주문·intent를 연결한다(이벤트가 먼저 와서 행이 있어도 채운다)
             self.ledger.conn.execute(
-                "INSERT OR IGNORE INTO broker_orders(order_id, intent_id, parent_order_id, status, last_synced_at) "
-                "VALUES (?,?,?,?,?)", (ack.order_id, intent_id, oid, "CANCEL_REQUEST", self._now().isoformat()))
+                "INSERT INTO broker_orders(order_id, intent_id, parent_order_id, status, last_synced_at) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(order_id) DO UPDATE SET "
+                "intent_id=COALESCE(broker_orders.intent_id, excluded.intent_id), "
+                "parent_order_id=COALESCE(broker_orders.parent_order_id, excluded.parent_order_id)",
+                (ack.order_id, intent_id, oid, "CANCEL_REQUEST", self._now().isoformat()))
             await self.on_order_update(await self.port.get_order(oid))
 
     async def cancel_open(self, side: str | None = "BUY") -> int:
