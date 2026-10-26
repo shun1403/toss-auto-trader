@@ -6,7 +6,7 @@
 - 명령: /status, /stop, /resume CONFIRM, /mode observe|paper|approve, /pending, /evidence [YYYY-MM-DD],
   /classify <id> dividend|ignore — CLI와 같은 동작이다.
 - 알림: `alerts`를 커서 방식으로 읽어 보낸다(PC 토스트와 별개로 전달).
-- 승인: 승인 대기 주문마다 근거 카드 요약과 [승인] [거절] 버튼을 보낸다. 유효시간은 120초 또는 15:10 중 먼저 오는 시각.
+- 승인: 승인 대기 주문마다 근거 카드 요약과 [승인] [거절] 버튼을 보낸다. 유효시간은 120초 또는 승인 마감 중 먼저 오는 시각.
   승인은 DB에 기록만 하고, 트레이더가 위험 게이트를 다시 돌린 뒤 제출한다.
 - 메시지에는 계좌번호·토큰·accountSeq를 넣지 않는다(마스킹 후 전송).
 - 텔레그램 장애는 매매 루프에 영향을 주지 않는다(별도 프로세스, PC 알림은 계속 동작).
@@ -94,7 +94,7 @@ class TelegramBot:
         async def _no_reeval(_row):  # 봇은 기록만, 재검증·제출은 트레이더
             raise RuntimeError("봇에서는 재검증하지 않음")
 
-        self.approvals = ApprovalQueue(ex, _no_reeval, deadline=config.strategy.schedule.approval_deadline, now=now)
+        self.approvals = ApprovalQueue(ex, _no_reeval, schedule=config.strategy.schedule, now=now)
         self.kill = KillSwitch(ledger, config.app.paths.kill_file)
 
     async def send(self, text: str, markup: dict | None = None) -> dict[str, Any]:
@@ -193,8 +193,7 @@ class TelegramBot:
                 pass
 
     def _button_deadline(self, sent_at: datetime) -> datetime:
-        cutoff = datetime.combine(sent_at.date(), self.cfg.strategy.schedule.approval_deadline, tzinfo=sent_at.tzinfo)
-        return min(sent_at + BUTTON_TTL, cutoff)
+        return min(sent_at + BUTTON_TTL, self.cfg.strategy.schedule.approval_deadline_for(sent_at))
 
     def _dossier_text(self, day: date) -> str | None:
         path = self.cfg.app.paths.reports_dir / "evidence" / f"{day:%Y%m%d}.md"

@@ -3,8 +3,10 @@
     uv run python -m toss_trader.main [--mode observe|paper|approve|auto]
 
 - 시작: `state/trader.lock` 파일 락(못 잡으면 종료) → 원장 초기화 → REST 재동기화 → 대사.
-- 매 초 `tick()`: 하트비트, 긴급정지 요청 처리, 승인 처리, 시각별 작업(14:55 대사, 15:00 판단,
-  15:10 승인 마감, 15:15 미체결 매수 취소, 15:20 대사), 1분마다 자동 중지 조건 점검.
+- 매 초 `tick()`: 하트비트, 긴급정지 요청 처리, 승인 처리, 시각별 작업, 1분마다 자동 중지 조건 점검.
+- 판단은 `schedule.decision_times`의 시각마다 한다(기본은 15:00 한 번). 판단마다
+  7분 전 미체결 매수 취소·지난 승인 요청 마감 → 5분 전 대사 → 판단. 앞 판단의 주문이 안 됐거나(미체결·승인 마감·
+  위험 게이트 거부) 취소돼도 다음 판단 시각에 다시 판단한다. 15:10 승인 마감, 15:15 미체결 매수 취소, 15:20 대사.
 - 실시간 체결(`on_trade`): 시세 캐시, 장중 손절 감시, (페이퍼) 페이퍼 브로커 체결 시뮬레이션.
 - 분석 작업(news·market·forecast) 결과는 읽기만 한다. 없거나 오래되면 해당 근거 "실패" → 매수 안 함.
 """
@@ -88,8 +90,7 @@ class TraderApp:
         self.notifier = Notifier(ledger)
         self.kill = KillSwitch(ledger, self.paths.kill_file)
         self.executor = Executor(ledger, port, now=now, on_halt=self._on_halt)
-        self.approvals = ApprovalQueue(self.executor, self._reevaluate,
-                                       deadline=config.strategy.schedule.approval_deadline, now=now)
+        self.approvals = ApprovalQueue(self.executor, self._reevaluate, schedule=config.strategy.schedule, now=now)
         self.commission = Decimal("0.00015")
         self.reconciler = Reconciler(ledger, account, self.executor, commission_rate=self.commission, now=now,
                                      on_halt=self._on_halt)
@@ -99,10 +100,15 @@ class TraderApp:
         )
         self.last_recon_ok = True
         sched = config.strategy.schedule
-        self.jobs = [
-            _Job(time(8, 0), "morning_reconcile", lambda: self.reconcile("0800")),
-            _Job(time(14, 55), "pre_decision_reconcile", lambda: self.reconcile("1455")),
-            _Job(sched.decision_time, "decision", self.run_decision),
+        self.jobs = [_Job(time(8, 0), "morning_reconcile", lambda: self.reconcile("0800"))]
+        for t in sched.cycles():
+            rt = _shift(t, -5)
+            self.jobs += [
+                _Job(_shift(t, -7), f"prepare_{t:%H%M}", self._prepare_cycle),
+                _Job(rt, f"reconcile_{t:%H%M}", lambda trig=f"{rt:%H%M}": self.reconcile(trig)),
+                _Job(t, f"decision_{t:%H%M}", self.run_decision),
+            ]
+        self.jobs += [
             _Job(sched.approval_deadline, "approval_deadline", self._expire_approvals),
             _Job(sched.cancel_open_orders_time, "cancel_open_buys", self._cancel_open_buys),
             _Job(time(15, 20), "post_close_reconcile", lambda: self.reconcile("1520")),
@@ -145,6 +151,7 @@ class TraderApp:
                     self.notifier.error(f"JOB_FAILED_{j.name.upper()}", f"{type(e).__name__}: {e}")
         if self._last_minute is None or now - self._last_minute >= timedelta(minutes=1):
             self._last_minute = now
+            self._expire_approvals()
             await self._auto_halts()
 
     async def on_trade(self, symbol: str, price: int, at: datetime) -> None:
@@ -158,7 +165,14 @@ class TraderApp:
             self.notifier.warn("STOP_LOSS_TRIGGERED", f"{symbol} {price:,} ≤ 손절선")
             await self.handle_signal(sig, dossier=None)
 
-    # ------------------------------------------------------------ 15:00 판단
+    # ------------------------------------------------------------ 판단 (decision_times마다)
+
+    async def _prepare_cycle(self) -> None:
+        """다음 판단 전에 앞 판단의 미체결 매수와 마감 지난 승인 요청을 정리한다(다시 판단할 수 있게)."""
+        self._expire_approvals()
+        n = await self.executor.cancel_open("BUY")
+        if n:
+            self.notifier.info("CYCLE_CANCEL", f"미체결 매수 {n}건 취소 → 다음 판단에서 다시 판단")
 
     async def run_decision(self) -> Dossier | None:
         now = self.now()
@@ -380,6 +394,10 @@ class TraderApp:
         if rate is not None:
             self.commission = rate
             self.reconciler.rate = rate
+
+
+def _shift(t: time, minutes: int) -> time:
+    return (datetime.combine(date(2000, 1, 1), t) + timedelta(minutes=minutes)).time()
 
 
 def restore_paper_state(paper: Any, executor: Executor) -> int:

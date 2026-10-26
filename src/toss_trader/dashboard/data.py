@@ -26,7 +26,9 @@ LAYER_ORDER = ("L1", "L2", "L3", "V1", "V2", "V3")
 
 def _approval_deadline(config: Config, created_at: str) -> str:
     created = datetime.fromisoformat(created_at)
-    return datetime.combine(created.date(), config.strategy.schedule.approval_deadline, tzinfo=KST).isoformat()
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=KST)
+    return config.strategy.schedule.approval_deadline_for(created).isoformat()
 
 
 def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = Path("config")) -> dict[str, Any]:

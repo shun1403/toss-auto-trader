@@ -11,7 +11,7 @@ import os
 import sys
 import tomllib
 from collections.abc import Iterable
-from datetime import time
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
@@ -216,9 +216,41 @@ class Sizing(_Strict):
 
 
 class Schedule(_Strict):
+    """하루 판단 시각들. `decision_times = []`이면 `decision_time` 한 번만 판단한다."""
+
     decision_time: time = time(15, 0)
-    approval_deadline: time = time(15, 10)
+    decision_times: list[time] = Field(
+        default_factory=lambda: [time(10, 0), time(11, 0), time(13, 0), time(14, 0), time(15, 0)]
+    )
+    approval_window_min: int = 10  # 판단마다 승인 대기 시간(분). approval_deadline을 넘지 않는다
+    approval_deadline: time = time(15, 10)  # 하루 마지막 승인 마감
     cancel_open_orders_time: time = time(15, 15)
+
+    @model_validator(mode="after")
+    def _check(self) -> Schedule:
+        cycles = self.cycles()
+        if len(set(cycles)) != len(cycles):
+            raise ValueError("decision_times에 같은 시각이 두 번 있다")
+        if not 1 <= self.approval_window_min <= 60:
+            raise ValueError("approval_window_min은 1~60분")
+        if cycles[-1] > self.approval_deadline or self.approval_deadline >= self.cancel_open_orders_time:
+            raise ValueError("판단 시각 ≤ approval_deadline < cancel_open_orders_time 이어야 한다")
+        for a, b in zip(cycles, cycles[1:]):
+            if _minutes(b) - _minutes(a) < 15:
+                raise ValueError(f"판단 간격은 15분 이상: {a:%H:%M} → {b:%H:%M}")
+        return self
+
+    def cycles(self) -> list[time]:
+        return sorted(self.decision_times) if self.decision_times else [self.decision_time]
+
+    def approval_deadline_for(self, created: datetime) -> datetime:
+        """그 판단에서 나온 승인 요청의 마감: 요청 + approval_window_min, 단 하루 마감을 넘지 않는다."""
+        day_end = datetime.combine(created.date(), self.approval_deadline, tzinfo=created.tzinfo)
+        return min(created + timedelta(minutes=self.approval_window_min), day_end)
+
+
+def _minutes(t: time) -> int:
+    return t.hour * 60 + t.minute
 
 
 class StrategyConfig(_Strict):

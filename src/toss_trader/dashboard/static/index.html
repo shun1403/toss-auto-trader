@@ -535,7 +535,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
   function renderDossier(s) {
     const box = $("dossier"); box.replaceChildren();
     const d = s.dossier;
-    if (!d) { box.append(el("div", { class: "empty", text: "아직 근거 카드가 없습니다. 거래일 15:00에 만들어집니다." })); $("dossier-sub").textContent = ""; return; }
+    if (!d) { box.append(el("div", { class: "empty", text: "아직 근거 카드가 없습니다. 거래일 판단 시각(설정: strategy.toml의 decision_times)에 만들어집니다." })); $("dossier-sub").textContent = ""; return; }
     $("dossier-sub").textContent = `${d.is_today ? "오늘" : d.decided_at.slice(0, 10)} ${hhmm(d.decided_at)} · 전략 v${d.strategy_version}`;
     const DEC = { BUY: "매수", SELL: "매도", HOLD: "보류" };
     const held = d.reason_codes.length === 1 && d.reason_codes[0] === "ALREADY_HELD";

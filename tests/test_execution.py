@@ -1,5 +1,5 @@
 import sys
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -302,7 +302,7 @@ def queue(h, result_fn):
     async def reevaluate(row):
         return result_fn(row)
 
-    return ApprovalQueue(h.ex, reevaluate, deadline=time(15, 10), now=h.clock)
+    return ApprovalQueue(h.ex, reevaluate, now=h.clock)
 
 
 async def test_approval_flow_revalidates_and_submits(h):

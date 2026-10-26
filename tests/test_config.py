@@ -129,3 +129,32 @@ def test_partial_secrets_report_only_missing(tmp_path):
 )
 def test_mask_account(raw, expected):
     assert mask_account(raw) == expected
+
+
+def test_schedule_cycles_and_approval_deadline():
+    from datetime import datetime, time
+    from zoneinfo import ZoneInfo
+
+    from toss_trader.config import Schedule
+
+    s = Schedule()
+    assert s.cycles() == [time(10, 0), time(11, 0), time(13, 0), time(14, 0), time(15, 0)]
+    assert Schedule(decision_times=[]).cycles() == [time(15, 0)]
+    kst = ZoneInfo("Asia/Seoul")
+    assert s.approval_deadline_for(datetime(2026, 11, 3, 10, 0, 5, tzinfo=kst)) == datetime(2026, 11, 3, 10, 10, 5,
+                                                                                            tzinfo=kst)
+    assert s.approval_deadline_for(datetime(2026, 11, 3, 15, 5, tzinfo=kst)) == datetime(2026, 11, 3, 15, 10, tzinfo=kst)
+
+
+@pytest.mark.parametrize("kw", [
+    dict(decision_times=["10:00:00", "10:10:00"]),  # 간격 15분 미만
+    dict(decision_times=["10:00:00", "10:00:00"]),
+    dict(decision_times=["15:12:00"]),  # 승인 마감 이후
+    dict(approval_window_min=0),
+    dict(approval_deadline="15:20:00"),  # 취소 시각 이후
+])
+def test_schedule_validation(kw):
+    from toss_trader.config import Schedule
+
+    with pytest.raises(ValueError):
+        Schedule(**kw)
