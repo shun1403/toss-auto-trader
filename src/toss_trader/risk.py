@@ -474,8 +474,9 @@ def _check_holdings(req, ctx, risk, out, is_buy):
 def _check_daily_loss(req, ctx, risk, out, is_buy):
     if not is_buy:
         return
-    if ctx.realized_pnl_today is None or ctx.realized_pnl_today <= -risk.daily_realized_loss_limit_krw:
-        out.fail(Reject.DAILY_LOSS, f"{ctx.realized_pnl_today}")
+    limit = risk.daily_loss_limit_krw(ctx.peak_equity or risk.initial_capital_krw)
+    if ctx.realized_pnl_today is None or ctx.realized_pnl_today <= -limit:
+        out.fail(Reject.DAILY_LOSS, f"{ctx.realized_pnl_today} (한도 {limit})")
 
 
 # ⑭ 최고점 대비 손실 (평가 기준) — 위반 시 전체 중지
@@ -483,8 +484,9 @@ def _check_drawdown(req, ctx, risk, out, is_buy):
     if ctx.equity is None or ctx.peak_equity is None:
         out.fail(Reject.DRAWDOWN, "평가금액 모름")
         return
-    if ctx.peak_equity - ctx.equity >= risk.max_drawdown_krw:
-        out.fail(Reject.DRAWDOWN, f"낙폭 {ctx.peak_equity - ctx.equity}")
+    limit = risk.drawdown_limit_krw(ctx.peak_equity)
+    if ctx.peak_equity - ctx.equity >= limit:
+        out.fail(Reject.DRAWDOWN, f"낙폭 {ctx.peak_equity - ctx.equity} (한도 {limit})")
 
 
 # ⑮ 미체결 매수 수·반대 방향 미체결·일일 주문 수·분당 시도

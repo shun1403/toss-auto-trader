@@ -4,6 +4,9 @@
 - 과거 이벤트 일정: config/events_history.toml(선택). 없으면 계산되는 동시 만기일만 반영.
 - Timestral 롤링 예측: data/forecasts_rolling.csv(선택, forecast/rolling.py 결과).
 - `--emit-forecast-inputs DIR`: 롤링 예측용 입력 JSON을 5거래일 간격으로 만든다(그 시점까지 데이터만).
+- `--start auto|YYYY-MM-DD`: 평가 시작일. auto는 KOSPI·수급·SPY가 모두 갖춰지고 지표 기간이 지난 첫날.
+- `--sweep`: 개발 구간에서만 설정 조합을 비교한다(검증 구간·잠금 파일은 건드리지 않음). `--grid FILE.json`으로 조합 지정
+  예: {"exit.stop_loss_pct": ["3", "5"], "sizing.max_position_pct": ["50", "100"]}
 """
 
 from __future__ import annotations
@@ -16,7 +19,14 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from toss_trader.backtest import BacktestData, load_bars_csv, splice_proxy, write_report
+from toss_trader.backtest import (
+    BacktestData,
+    auto_start,
+    load_bars_csv,
+    splice_proxy,
+    write_report,
+    write_sweep_report,
+)
 from toss_trader.config import load_config
 from toss_trader.insights.events import load_events
 from toss_trader.insights.forecast_input import build_forecast_input
@@ -85,6 +95,9 @@ def main() -> int:
     p.add_argument("--force", action="store_true", help="검증 구간 재평가(보고서에 기록됨)")
     p.add_argument("--emit-forecast-inputs", default=None)
     p.add_argument("--step", type=int, default=5)
+    p.add_argument("--start", default=None, help="auto 또는 YYYY-MM-DD (기본: 데이터 처음부터)")
+    p.add_argument("--sweep", action="store_true", help="개발 구간 파라미터 탐색(검증 구간 미사용)")
+    p.add_argument("--grid", default=None, help="탐색 조합 JSON 파일")
     args = p.parse_args()
     config = load_config(args.config_dir)
     data, notes = load_data(Path(args.data_dir), Path(args.config_dir))
@@ -92,8 +105,22 @@ def main() -> int:
         n = emit_forecast_inputs(data, Path(args.emit_forecast_inputs), args.step, args.warmup)
         print(f"롤링 예측 입력 {n}개 생성 → forecast/rolling.py로 예측")
         return 0
+    start = None
+    if args.start == "auto":
+        start = auto_start(data, args.warmup)
+        notes.append(f"평가 시작일 자동 선택: {start} (KOSPI·수급·SPY가 모두 있고 지표 기간 {args.warmup}거래일이 지난 첫날)")
+    elif args.start:
+        start = date.fromisoformat(args.start)
+        notes.append(f"평가 시작일 지정: {start}")
+    if args.sweep:
+        grid = json.loads(Path(args.grid).read_text(encoding="utf-8")) if args.grid else None
+        path = write_sweep_report(data, config.strategy, config.risk, Path(args.reports_dir),
+                                  commission_rate=Decimal(args.commission), warmup=args.warmup, start=start, grid=grid)
+        print(f"탐색 보고서: {path}")
+        return 0
     path = write_report(data, config.strategy, config.risk, Path(args.reports_dir),
-                        commission_rate=Decimal(args.commission), warmup=args.warmup, notes=notes, force=args.force)
+                        commission_rate=Decimal(args.commission), warmup=args.warmup, notes=notes, force=args.force,
+                        start=start)
     print(f"보고서: {path}")
     return 0
 

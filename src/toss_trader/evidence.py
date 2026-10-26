@@ -68,6 +68,7 @@ class EvidenceInputs:
     buy_budget: int | None
     commission_rate: Decimal | None
     recent_forecast_q90: list[float] = field(default_factory=list)  # 최근 거래일 순, 마지막이 오늘
+    equity: int | None = None  # 평가자산(전략 현금 + 보유 평가). 비중 상한 계산용
 
 
 @dataclass(frozen=True)
@@ -330,6 +331,10 @@ def decide(inp: EvidenceInputs, cfg: StrategyConfig) -> Dossier:
         else:
             limit = round_to_tick(inp.best_ask, is_etf=True, direction="up")
             qty = buy_quantity(inp.buy_budget, limit, inp.commission_rate)
+            pct = cfg.sizing.max_position_pct
+            if pct < 100 and inp.equity is not None:  # 비중 상한
+                cap = int(Decimal(inp.equity) * pct / 100)
+                qty = min(qty, buy_quantity(cap, limit, inp.commission_rate))
             if qty == 0:
                 reasons.append("QTY_ZERO")
         if reasons:

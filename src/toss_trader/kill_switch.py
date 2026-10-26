@@ -90,9 +90,10 @@ class HealthInputs:
 
 def evaluate_auto_halts(h: HealthInputs, risk: RiskConfig) -> list[tuple[HaltState, str]]:
     out: list[tuple[HaltState, str]] = []
-    if h.realized_pnl_today <= -risk.daily_realized_loss_limit_krw:
+    peak_ref = h.peak_equity or risk.initial_capital_krw
+    if h.realized_pnl_today <= -risk.daily_loss_limit_krw(peak_ref):
         out.append((HaltState.HALT_BUY_TODAY, f"DAILY_LOSS {h.realized_pnl_today:,}원"))
-    if h.equity is not None and h.peak_equity is not None and h.peak_equity - h.equity >= risk.max_drawdown_krw:
+    if h.equity is not None and h.peak_equity is not None and h.peak_equity - h.equity >= risk.drawdown_limit_krw(h.peak_equity):
         out.append((HaltState.HALT_ALL, f"MAX_DRAWDOWN {h.peak_equity - h.equity:,}원"))
     if h.forbidden:
         out.append((HaltState.HALT_ALL, "API_FORBIDDEN 403"))

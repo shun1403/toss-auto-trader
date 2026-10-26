@@ -55,6 +55,20 @@ class RiskConfig(_Strict):
     limit_price_max_deviation_pct: Decimal = Decimal("1.0")
     insight_max_age_min: int = 30
     max_order_attempts_per_minute: int = 3
+    # 비율 한도(선택). 설정하면 위의 금액 한도 대신 '최고점 평가자산 × 비율'을 쓴다.
+    # 금액 한도는 계좌가 커질수록 비율로 점점 빡빡해지므로, 전략 v1.1.0부터 비율 한도를 검토한다.
+    max_drawdown_pct: Decimal | None = None
+    daily_realized_loss_limit_pct: Decimal | None = None
+
+    def drawdown_limit_krw(self, peak_equity: int) -> int:
+        if self.max_drawdown_pct is None:
+            return self.max_drawdown_krw
+        return int(Decimal(peak_equity) * self.max_drawdown_pct / 100)
+
+    def daily_loss_limit_krw(self, peak_equity: int) -> int:
+        if self.daily_realized_loss_limit_pct is None:
+            return self.daily_realized_loss_limit_krw
+        return int(Decimal(peak_equity) * self.daily_realized_loss_limit_pct / 100)
 
     @field_validator("allowed_leverage_factor", mode="before")
     @classmethod
@@ -94,6 +108,10 @@ class RiskConfig(_Strict):
                 raise ValueError(f"{name}는 0보다 커야 한다")
         if not 0 <= self.cash_reserve_krw < self.initial_capital_krw:
             raise ValueError("cash_reserve_krw는 0 이상, 초기금 미만이어야 한다")
+        for name in ("max_drawdown_pct", "daily_realized_loss_limit_pct"):
+            v = getattr(self, name)
+            if v is not None and not Decimal("0") < v <= Decimal("50"):
+                raise ValueError(f"{name}는 0 초과 50 이하(%)여야 한다")
         if self.trading_window_start >= self.trading_window_end:
             raise ValueError("거래 시간창 시작이 종료보다 늦다")
         if not self.whitelist:
@@ -184,6 +202,19 @@ class Freshness(_Strict):
     news_max_age_min: int = 60
 
 
+class Sizing(_Strict):
+    """비중 상한: 한 번에 사는 금액을 평가자산의 이 비율 이하로 제한한다(100이면 예산 전부)."""
+
+    max_position_pct: Decimal = Decimal("100")
+
+    @field_validator("max_position_pct")
+    @classmethod
+    def _range(cls, v: Decimal) -> Decimal:
+        if not Decimal("1") <= v <= Decimal("100"):
+            raise ValueError("max_position_pct는 1~100")
+        return v
+
+
 class Schedule(_Strict):
     decision_time: time = time(15, 0)
     approval_deadline: time = time(15, 10)
@@ -197,6 +228,7 @@ class StrategyConfig(_Strict):
     forecast: ForecastRule = ForecastRule()
     veto: VetoRules = VetoRules()
     exit: ExitRules = ExitRules()
+    sizing: Sizing = Sizing()
     freshness: Freshness = Freshness()
     schedule: Schedule = Schedule()
 
