@@ -480,6 +480,7 @@ async def run_service(config: Config, config_dir: Path, mode_arg: str | None) ->
         print("다른 트레이더가 실행 중이다(state/trader.lock).", file=sys.stderr)
         return 3
     ledger = Ledger.open(paths.db_path)
+    ledger.ensure_initial(config.risk.initial_capital_krw)  # 첫 실행: restore_paper_state가 원장 현금을 읽기 전에 필요
 
     if mode_arg == Mode.AUTO.value and config.app.mode is not Mode.AUTO:
         print("auto 모드는 config/app.toml로만 켤 수 있다.", file=sys.stderr)
