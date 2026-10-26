@@ -1,4 +1,4 @@
-"""백테스트용 과거 데이터 수집 (Task 10-1). 운영 PC에서 실행: `uv run python scripts/backfill.py`
+"""백테스트용 과거 데이터 수집 (Task 10-1). 운영 PC(관리자)에서 실행: `.venv\\Scripts\\python.exe scripts\\backfill.py`
 
 토스 API에서 일봉(ETF·KODEX 200·KOSPI·SPY·QQQ)과 KOSPI 투자자별 매매대금을 페이징 수집해 data/*.csv로 저장한다.
 """
@@ -8,14 +8,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from toss_trader.backtest import Bar, save_bars_csv
 from toss_trader.config import load_config, load_secrets
-from toss_trader.insights.market_job import parse_flow_rows
+from toss_trader.insights.market_job import FLOW_PAGE, fetch_flows
 from toss_trader.logsetup import configure_logging, get_logger
 from toss_trader.runtime import open_runtime
 
@@ -32,26 +32,17 @@ async def fetch_all_bars(fetch_page) -> list[Bar]:
         for c in page.candles:
             d = c.time.date() if isinstance(c.time, datetime) else c.time
             out[d] = Bar(d, Decimal(c.open), Decimal(c.high), Decimal(c.low), Decimal(c.close))
-        if not page.next_before or not page.candles:
+        if not page.next_before or not page.candles or page.next_before == before:
             break
         before = page.next_before
     return sorted(out.values(), key=lambda b: b.date)
 
 
 async def fetch_all_flows(client: Any, symbol: str = "KOSPI") -> list[tuple[date, int]]:
-    rows: dict[date, int] = {}
-    until: str | None = None
-    for _ in range(MAX_PAGES):
-        raw = await client.get_market_investor_trading(symbol, interval="1d", count=200, until=until)
-        items = raw if isinstance(raw, list) else (raw or {}).get("items") or (raw or {}).get("data") or []
-        parsed = parse_flow_rows(items)
-        new = [f for f in parsed if f.date not in rows]
-        if not new:
-            break
-        for f in new:
-            rows[f.date] = f.net_krw
-        until = (min(rows) - timedelta(days=1)).isoformat()
-    return sorted(rows.items())
+    flows = await fetch_flows(
+        lambda u: client.get_market_investor_trading(symbol, interval="1d", count=FLOW_PAGE, until=u),
+        MAX_PAGES * FLOW_PAGE)
+    return [(f.date, f.net_krw) for f in flows]
 
 
 async def main() -> int:
