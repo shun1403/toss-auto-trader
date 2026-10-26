@@ -173,8 +173,8 @@ if (Test-Path $secretsFile) {
 $keys = [ordered]@{
     "TOSS_CLIENT_ID"      = "토스증권 Open API Client ID"
     "TOSS_CLIENT_SECRET"  = "토스증권 Open API Client Secret"
-    "NAVER_CLIENT_ID"     = "네이버 검색 API Client ID"
-    "NAVER_CLIENT_SECRET" = "네이버 검색 API Client Secret"
+    "NAVER_CLIENT_ID"     = "(선택) 네이버 검색 API Client ID — 없으면 Enter (구글 뉴스 사용)"
+    "NAVER_CLIENT_SECRET" = "(선택) 네이버 검색 API Client Secret — 없으면 Enter"
     "LLM_API_KEY"         = "Claude API 키 (sk-ant-...)"
     "TELEGRAM_BOT_TOKEN"  = "(선택) 텔레그램 봇 토큰"
     "TELEGRAM_CHAT_ID"    = "(선택) 텔레그램 chat_id"
