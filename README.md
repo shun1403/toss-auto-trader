@@ -21,8 +21,8 @@
 | 준비물 | 어디서 | 비고 |
 |---|---|---|
 | 토스증권 Open API 키 | 토스증권 WTS → 설정 → Open API | Client ID / Secret |
-| 네이버 검색 API 키 | [네이버 개발자센터](https://developers.naver.com) → 애플리케이션 등록 → 검색 | 무료, 뉴스 수집용 |
-| Claude API 키 | [Anthropic Console](https://console.anthropic.com) | 뉴스 위험 분류용(소액) |
+| Claude API 키 | [Anthropic Console](https://console.anthropic.com) → Billing 충전 → API Keys | 뉴스 위험 분류용, 한 달 수백 원 수준 |
+| (선택) 네이버 검색 API 키 | [네이버 개발자센터](https://developers.naver.com) → 애플리케이션 등록 → 검색 | 없으면 키가 필요 없는 구글 뉴스 RSS로 자동 수집 |
 | 자동매매 전용 계좌 | 토스증권 | 100,000원만 입금, 미수·신용 끄기 |
 
 키가 아직 없어도 설치는 할 수 있습니다. 설치 중 키 입력 단계에서 Enter로 건너뛰고, 키를 받은 뒤 `setup.bat`을 다시 실행하면 됩니다.
@@ -117,7 +117,7 @@ ZIP으로 받은 경우에는 새 ZIP을 풀고 `setup.bat`을 다시 실행하�
 | 프로세스 | 실행 | 하는 일 |
 |---|---|---|
 | 트레이더 `toss_trader.main` | 서비스(상시) | 시세·주문 이벤트, 15:00 판단, 위험 게이트, 주문, 대사, 장중 손절 |
-| `news_job` | 평일 08:30·14:25 | 네이버 뉴스 수집 → LLM 위험 분류(거부권만) |
+| `news_job` | 평일 08:30·14:25 | 뉴스 수집(네이버 또는 구글 뉴스 RSS) → LLM 위험 분류(거부권만) |
 | `market_job` | 평일 14:30 | 지수·수급·해외·환율·변동성 지표 + 예측 입력 생성 |
 | `forecast/forecast_job.py` | 평일 14:40 (별도 가상환경, 선택) | Timestral 5일 분포 예측 |
 | `healthcheck`·`ip_watch` | 5분마다 | 트레이더 하트비트 감시, 공인 IP 변경 감지 |

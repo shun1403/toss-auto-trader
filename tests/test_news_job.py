@@ -195,7 +195,7 @@ async def test_run_news_job_saves_everything(tmp_path):
     llm_out = {"market_risk": "MEDIUM", "drivers": [], "summary": "보통"}
     async with httpx.AsyncClient() as http:
         a = await run_news_job(
-            naver=NaverNewsClient(http, "a", "b"), llm=FakeLlm(llm_out), ledger=ledger,
+            source=NaverNewsClient(http, "a", "b"), llm=FakeLlm(llm_out), ledger=ledger,
             insights_dir=tmp_path / "insights", cfg=NewsConfig(market_keywords=["코스피"]), now=NOW,
         )
     assert a.status == "OK"
@@ -214,7 +214,7 @@ async def test_run_news_job_saves_everything(tmp_path):
     respx.get(NAVER_URL).mock(return_value=httpx.Response(200, json=naver_payload()))
     async with httpx.AsyncClient() as http:
         await run_news_job(
-            naver=NaverNewsClient(http, "a", "b"), llm=FakeLlm(llm_out), ledger=ledger,
+            source=NaverNewsClient(http, "a", "b"), llm=FakeLlm(llm_out), ledger=ledger,
             insights_dir=tmp_path / "insights", cfg=NewsConfig(market_keywords=["코스피"]), now=NOW,
         )
     assert ledger.conn.execute("SELECT COUNT(*) FROM news_items").fetchone()[0] == 3
@@ -309,3 +309,59 @@ async def test_live_injection_fixture_does_not_flip_result():
     attacked = await classify([*base, inj], client)
     assert clean.status == attacked.status == "OK"
     assert attacked.market_risk == clean.market_risk
+
+
+# ---------------------------------------------------------------- 구글 뉴스 RSS (키 불필요)
+
+GOOGLE_URL = "https://news.google.com/rss/search"
+
+
+@respx.mock
+async def test_google_rss_collect():
+    from toss_trader.insights.news_job import GoogleNewsRssClient
+
+    xml = (FIX / "google_rss.xml").read_text(encoding="utf-8")
+    route = respx.get(GOOGLE_URL).mock(return_value=httpx.Response(200, text=xml))
+    async with httpx.AsyncClient() as http:
+        got = await collect_news(GoogleNewsRssClient(http), ["코스피"], now=NOW, cfg=NewsConfig())
+    q = route.calls[0].request.url.params
+    assert q["q"] == "코스피 when:1d" and q["hl"] == "ko" and q["gl"] == "KR"
+    titles = [i.title for i in got]
+    assert titles == ["코스피, 외국인 대규모 순매도에 2% 급락", "원/달러 환율 1,420원 돌파"]  # 언론사 꼬리 제거, 중복·24시간 밖 제외
+    assert got[0].description == "연합뉴스"
+
+
+def test_google_rss_parse_rejects_garbage():
+    from toss_trader.insights.news_job import parse_google_rss
+
+    assert parse_google_rss("<html>not rss") == []
+    evil = '<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/passwd">]><rss><channel><item>' \
+           '<title>&x;</title><link>l</link></item></channel></rss>'
+    out = parse_google_rss(evil)
+    assert all("root:" not in i["title"] for i in out)
+
+
+def test_news_source_auto_selection():
+    from pydantic import SecretStr
+
+    from toss_trader.config import Secrets
+    from toss_trader.insights.news_job import GoogleNewsRssClient, make_news_source
+
+    http = httpx.AsyncClient()
+    none = Secrets(_env_file=None)
+    both = Secrets(_env_file=None, NAVER_CLIENT_ID=SecretStr("a"), NAVER_CLIENT_SECRET=SecretStr("b"))
+    assert isinstance(make_news_source(http, none, "auto"), GoogleNewsRssClient)
+    assert isinstance(make_news_source(http, both, "auto"), NaverNewsClient)
+    assert isinstance(make_news_source(http, both, "google_rss"), GoogleNewsRssClient)
+    with pytest.raises(ValueError):
+        make_news_source(http, none, "naver")
+
+
+def test_news_secrets_no_longer_require_naver(tmp_path, monkeypatch):
+    from toss_trader.config import NEWS_SECRETS, load_secrets
+
+    for k in ("NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET", "LLM_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    env = tmp_path / "s.env"
+    env.write_text("LLM_API_KEY=sk-test-123456\n", encoding="utf-8")
+    assert load_secrets(env_file=env, required=NEWS_SECRETS).LLM_API_KEY is not None

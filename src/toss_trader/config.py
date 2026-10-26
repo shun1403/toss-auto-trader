@@ -213,6 +213,7 @@ class LlmConfig(_Strict):
 
 
 class NewsConfig(_Strict):
+    source: Literal["auto", "naver", "google_rss"] = "auto"  # auto: 네이버 키가 있으면 네이버, 없으면 구글 뉴스 RSS
     market_keywords: list[str] = Field(
         default_factory=lambda: ["코스피", "증시", "외국인 순매도", "기준금리", "환율", "FOMC", "밸류업"]
     )
@@ -356,7 +357,7 @@ class Secrets(BaseSettings):
 
 
 TRADER_SECRETS = ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET")
-NEWS_SECRETS = ("NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET", "LLM_API_KEY")
+NEWS_SECRETS = ("LLM_API_KEY",)  # 네이버 키는 선택(없으면 구글 뉴스 RSS)
 
 
 def load_secrets(env_file: Path | str | None = None, required: Iterable[str] = TRADER_SECRETS) -> Secrets:

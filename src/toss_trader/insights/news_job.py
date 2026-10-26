@@ -2,7 +2,8 @@
 
 뉴스는 **거부권만** 가진다. 이 작업의 결과(`market_risk`)는 HIGH일 때 매수를 막을 뿐, 매수를 만들지 않는다.
 
-- 수집: 네이버 검색 API(뉴스), 키워드별 최신순 100건, 24시간 필터, URL·제목 유사도 중복 제거.
+- 수집: 네이버 검색 API(뉴스) 또는 구글 뉴스 RSS(키 불필요). 키워드별 최신순 최대 100건, 24시간 필터,
+  URL·제목 유사도 중복 제거. `config/news.toml`의 `source = "auto"`면 네이버 키가 있을 때 네이버, 없으면 구글.
 - 분류: 기사는 신뢰하지 않는 입력이다. 데이터 구역 안에만 넣고, 그 안의 지시를 따르지 말라고 명시한다.
 - 검증: 스키마 위반 → 1회 재시도 → `UNAVAILABLE`. 없는 기사 ID를 인용한 항목은 버린다.
   `HIGH`는 서로 다른 기사 2건 이상이 뒷받침하는 severity 3(부정) 항목이 있을 때만 인정한다.
@@ -38,6 +39,7 @@ from toss_trader.logsetup import get_logger
 log = get_logger(__name__)
 KST = ZoneInfo("Asia/Seoul")
 NAVER_NEWS_URL = "https://openapi.naver.com/v1/search/news.json"
+GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search"
 
 # ---------------------------------------------------------------- 수집
 
@@ -88,14 +90,66 @@ class NaverNewsClient:
         return list(resp.json().get("items", []))
 
 
-async def collect_news(naver: NaverNewsClient, keywords: list[str], *, now: datetime, cfg: NewsConfig) -> list[NewsItem]:
+class GoogleNewsRssClient:
+    """구글 뉴스 RSS 검색(한국어·한국). API 키가 필요 없다. 네이버 응답과 같은 모양의 dict로 돌려준다."""
+
+    def __init__(self, http: httpx.AsyncClient):
+        self._http = http
+
+    async def search(self, query: str, display: int = 100) -> list[dict[str, Any]]:
+        resp = await self._http.get(
+            GOOGLE_NEWS_RSS_URL,
+            params={"q": f"{query} when:1d", "hl": "ko", "gl": "KR", "ceid": "KR:ko"},
+            headers={"User-Agent": "Mozilla/5.0 (toss-auto-trader news_job)"},
+            timeout=15,
+            follow_redirects=True,
+        )
+        resp.raise_for_status()
+        return parse_google_rss(resp.text)[:display]
+
+
+def parse_google_rss(xml_text: str) -> list[dict[str, Any]]:
+    import xml.etree.ElementTree as ET  # 외부 엔티티를 해석하지 않는다
+
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    out = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        source = (item.findtext("source") or "").strip()
+        if source and title.endswith(f" - {source}"):
+            title = title[: -len(source) - 3]
+        link = (item.findtext("link") or "").strip()
+        if not title or not link:
+            continue
+        out.append({"title": title, "originallink": link, "link": link, "description": source,
+                    "pubDate": (item.findtext("pubDate") or "").strip()})
+    return out
+
+
+def make_news_source(http: httpx.AsyncClient, secrets: Any, source: str) -> NaverNewsClient | GoogleNewsRssClient:
+    has_naver = all(
+        getattr(secrets, k, None) is not None and getattr(secrets, k).get_secret_value().strip()
+        for k in ("NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET")
+    )
+    if source == "naver" or (source == "auto" and has_naver):
+        if not has_naver:
+            raise ValueError("source = naver인데 NAVER_CLIENT_ID/SECRET이 없다")
+        return NaverNewsClient(http, secrets.NAVER_CLIENT_ID.get_secret_value(),
+                               secrets.NAVER_CLIENT_SECRET.get_secret_value())
+    return GoogleNewsRssClient(http)
+
+
+async def collect_news(source: NaverNewsClient | GoogleNewsRssClient, keywords: list[str], *, now: datetime, cfg: NewsConfig) -> list[NewsItem]:
     since = now - timedelta(hours=cfg.lookback_hours)
     seen_urls: set[str] = set()
     seen_titles: list[str] = []
     out: list[NewsItem] = []
     for kw in keywords:
         try:
-            raw = await naver.search(kw, cfg.per_keyword)
+            raw = await source.search(kw, cfg.per_keyword)
         except (httpx.HTTPError, ValueError) as e:
             log.warning("news_search_failed", keyword=kw, error=type(e).__name__)
             continue
@@ -320,9 +374,10 @@ def save_assessment(ledger: Ledger, a: NewsAssessment, run_at: datetime, insight
 
 
 async def run_news_job(
-    *, naver: NaverNewsClient, llm: LlmClient, ledger: Ledger, insights_dir: Path, cfg: NewsConfig, now: datetime
+    *, source: NaverNewsClient | GoogleNewsRssClient, llm: LlmClient, ledger: Ledger, insights_dir: Path,
+    cfg: NewsConfig, now: datetime,
 ) -> NewsAssessment:
-    items = await collect_news(naver, cfg.keywords, now=now, cfg=cfg)
+    items = await collect_news(source, cfg.keywords, now=now, cfg=cfg)
     save_news(ledger, items, now)
     assessment = await classify(items, llm, max_articles=cfg.max_articles_for_llm)
     path = save_assessment(ledger, assessment, now, insights_dir)
@@ -351,11 +406,9 @@ async def _main(argv: list[str] | None = None) -> int:
             llm: LlmClient = (
                 ClaudeClient.from_api_key(key, llm_cfg) if llm_cfg.provider == "claude" else MistralClient(http, key, llm_cfg)
             )
-            naver = NaverNewsClient(
-                http, secrets.NAVER_CLIENT_ID.get_secret_value(),  # type: ignore[union-attr]
-                secrets.NAVER_CLIENT_SECRET.get_secret_value(),  # type: ignore[union-attr]
-            )
-            a = await run_news_job(naver=naver, llm=llm, ledger=ledger, insights_dir=paths.insights_dir,
+            source = make_news_source(http, secrets, config.news.source)
+            log.info("news_source", source=type(source).__name__)
+            a = await run_news_job(source=source, llm=llm, ledger=ledger, insights_dir=paths.insights_dir,
                                    cfg=config.news, now=datetime.now(KST))
         if a.status != "OK":
             ledger.log_event("WARN", "NEWS_UNAVAILABLE", "; ".join(a.notes))
