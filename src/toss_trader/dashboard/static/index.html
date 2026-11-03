@@ -195,6 +195,11 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
   .layers .child { grid-template-columns: 18px 76px 1fr; }
   .hero-split { grid-template-columns: 1fr 1fr; }
 }
+.now-card { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.now-card .grow { flex: 1; min-width: 240px; }
+.now-title { font-size: 17px; font-weight: 600; }
+.now-desc { color: var(--ink-2); margin-top: 4px; overflow-wrap: anywhere; }
+.now-next { color: var(--ink-2); font-size: 13px; margin-top: 6px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 </style>
 </head>
@@ -210,6 +215,19 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
 
 <main id="main">
   <div id="banners" style="display: contents"></div>
+
+  <section class="card span-12" aria-labelledby="h-now">
+    <h2 id="h-now" class="sr">지금 상태</h2>
+    <div class="now-card">
+      <span id="now-icon"></span>
+      <div class="grow">
+        <div class="now-title" id="now-title" aria-live="polite">-</div>
+        <div class="now-desc" id="now-desc"></div>
+        <div class="now-next" id="now-next"></div>
+      </div>
+      <button class="btn primary" id="decide-now" type="button">지금 판단하기</button>
+    </div>
+  </section>
 
   <section class="card span-5" aria-labelledby="h-hero">
     <h2 id="h-hero">평가 자산 <span class="sub" id="hero-sub"></span></h2>
@@ -343,7 +361,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
   function render(s) {
     state = s;
     $("symbol").textContent = `${s.symbol} · 최초 배정금 ${won(s.money.initial)}원`;
-    renderChips(s); renderBanners(s); renderMoney(s); drawChart(s); renderDossier(s);
+    renderChips(s); renderBanners(s); renderNow(s); renderMoney(s); drawChart(s); renderDossier(s);
     renderInsights(s); renderOrders(s); renderAlerts(s); renderMode(s); renderQuarantine(s); renderEvents(s);
     $("footer").textContent = `마지막 갱신 ${new Date().toLocaleTimeString("ko-KR")} · 5초마다 자동 갱신 · 이 화면은 이 PC에서만 열립니다`;
   }
@@ -391,6 +409,43 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     }
     tickCountdowns();
   }
+  // ---------- 지금 상태 (왜 안 사는지 한 줄로) ----------
+  function nowView(s) {
+    const d = s.dossier;
+    const reasons = d ? d.reason_codes.filter((c) => c !== "ALREADY_HELD").map((c) => REASON_KO[c] || c) : [];
+    if (s.heartbeat.age_sec == null || s.heartbeat.age_sec > 180)
+      return ["critical", "트레이더가 멈춰 있습니다", "서비스가 꺼져 있거나 오류로 멈췄습니다. 관리자 PowerShell에서 Restart-Service toss-trader 를 실행하세요."];
+    if (s.kill_active) return ["critical", "긴급정지 상태라 주문하지 않습니다", "원인을 확인한 뒤 위 빨간 배너에서 재개하세요."];
+    if (s.halt_state === "HALT_ALL") return ["critical", "전체 중지 상태라 주문하지 않습니다", s.halt_reason + " — 원인을 확인한 뒤 위 배너에서 재개하세요."];
+    if (s.halt_state === "HALT_BUY") {
+      const auto = /^(API_ERRORS|PRICE_DELAYED|CLOCK_SKEW|RECONCILIATION_FAILED)/.test(s.halt_reason);
+      return ["serious", "매수 중지 상태라 새로 사지 않습니다", s.halt_reason + (auto ? " — 일시적 문제라 원인이 10분 넘게 사라지면 자동으로 풀립니다." : " — 원인을 확인한 뒤 위 배너에서 재개하세요.")];
+    }
+    if (s.halt_state === "HALT_BUY_TODAY") return ["warning", "오늘은 매수 중지입니다", s.halt_reason + " — 내일 자동으로 풀립니다."];
+    if (s.mode === "observe") return ["warning", "관찰 모드: 판단만 하고 주문은 하지 않습니다", "아래 '운영 모드'에서 페이퍼로 바꾸면 가상 돈으로 사고팝니다."];
+    if (s.pending_approvals.length) return ["info", "승인을 기다리는 주문이 있습니다", "위 파란 배너에서 승인하거나 거절하세요."];
+    if (s.open_orders.length) return ["info", "주문이 체결되기를 기다리는 중입니다", "다음 판단 때까지 체결되지 않으면 취소하고 새 가격으로 다시 판단합니다."];
+    if (!d || !d.is_today) return ["muted", "오늘은 아직 판단 전입니다", `장중 ${s.schedule.first}~${s.schedule.last}에 판단합니다.`];
+    const at = hhmm(d.decided_at);
+    if (d.decision === "BUY") return ["good", `${at} 매수 판단`, "주문 내역을 확인하세요."];
+    if (d.decision === "SELL") return ["good", `${at} 매도 판단`, "주문 내역을 확인하세요."];
+    if (d.reason_codes.length === 1 && d.reason_codes[0] === "ALREADY_HELD")
+      return ["good", `${at} 보유 유지`, "보유 중이고 손절·추세 이탈 같은 청산 조건이 없습니다."];
+    return ["muted", `${at} 판단: 사지 않음`, "이유: " + (reasons.join(", ") || "-") + " — 조건이 맞을 때만 삽니다. 자세한 근거는 아래 근거 카드."];
+  }
+  function renderNow(s) {
+    const [kind, title, desc] = nowView(s);
+    $("now-icon").replaceChildren(icon(kind === "info" ? "warning" : kind, GLYPH[kind === "info" ? "warning" : kind] || "·"));
+    $("now-title").textContent = title; $("now-desc").textContent = desc;
+    const sc = s.schedule; const every = sc.every_min ? `${sc.every_min}분마다` : `하루 ${sc.count}번`;
+    $("now-next").textContent = (sc.next ? `다음 판단 ${hhmm(sc.next)}` : "오늘 판단 끝") + ` · 장중 ${sc.first}~${sc.last} ${every}`;
+    const b = $("decide-now"); b.disabled = !sc.decide_now_open || s.mode === "auto";
+    b.title = b.disabled ? "장중(거래 시간)에만 누를 수 있습니다" : "다음 판단 시각을 기다리지 않고 지금 판단합니다";
+  }
+  $("decide-now").addEventListener("click", () => {
+    if (confirm("지금 판단할까요?\n\n조건이 맞으면 현재 모드대로 주문합니다(관찰: 기록만, 페이퍼: 가상 주문, 승인: 승인 요청).")) act("decide_now");
+  });
+
   function tickCountdowns() {
     for (const n of document.querySelectorAll("[data-deadline]")) {
       const left = Math.max(0, Math.floor((new Date(n.dataset.deadline) - new Date()) / 1000));

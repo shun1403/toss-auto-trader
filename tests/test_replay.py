@@ -437,3 +437,26 @@ async def test_default_schedule_decides_every_15_minutes_from_open(tmp_path):
     await w.tick_at(9, 23)  # 다음 판단(09:30) 7분 전 → 미체결 매수 취소
     await w.tick_at(9, 30, 1)
     assert len(w.intents()) == 2
+
+
+async def test_decide_now_from_dashboard(tmp_path):
+    w = World(tmp_path, start=(10, 2))
+    await w.app.startup()
+    write_insights(w.insights, DAY1, at=datetime(2026, 11, 3, 10, 0, tzinfo=KST))
+    w.ledger.set_state("decide_now_requested", w.clock().isoformat())
+    await w.tick_at(10, 2, 1)
+    assert w.ledger.conn.execute("SELECT COUNT(*) FROM evidence_dossiers").fetchone()[0] == 1
+    assert w.ledger.get_state("decide_now_requested") is None
+    [intent] = w.intents()
+    # 미체결이 있으면 다시 눌러도 바로 판단하지 않는다
+    w.ledger.set_state("decide_now_requested", w.clock().isoformat())
+    await w.tick_at(10, 3)
+    assert w.ledger.conn.execute("SELECT COUNT(*) FROM evidence_dossiers").fetchone()[0] == 1
+    assert w.alerts("DECIDE_NOW_SKIPPED") == 1
+    # 장 밖·오래된 요청은 무시
+    w.ledger.set_state("decide_now_requested", w.clock().isoformat())
+    await w.tick_at(16, 0)
+    assert w.alerts("DECIDE_NOW_SKIPPED") == 1  # 2분 넘게 지난 요청이라 조용히 버림
+    w.ledger.set_state("decide_now_requested", w.clock().isoformat())
+    await w.tick_at(16, 0, 5)
+    assert w.alerts("DECIDE_NOW_SKIPPED") == 2

@@ -84,6 +84,33 @@ def test_client_order_id_format():
     assert coid == "t261103-abcdef12-1" and len(coid) <= 36
 
 
+async def test_paper_marketable_limit_fills_immediately(h):
+    """매수 지정가가 최우선 매도호가 이상이면 실제처럼 접수 즉시 체결된다."""
+    h.paper.on_orderbook("496080", 26_105, 26_100)
+    iid = h.intent(qty=3)
+    await h.ex.submit(h.approved(iid, qty=3))
+    await h.drain()
+    assert h.state(iid) is IntentState.FILLED
+    assert h.ledger.position("496080").qty == 3 == h.paper.holdings["496080"]
+    assert h.ledger.strategy_cash() == h.paper.cash
+
+    h.clock.t += timedelta(minutes=1)
+    h.paper.on_orderbook("496080", 26_110, 26_105)
+    sid = h.intent(side="SELL", qty=3, price=26_105)
+    await h.ex.submit(h.approved(sid, side="SELL", qty=3, price=26_105))
+    await h.drain()
+    assert h.state(sid) is IntentState.FILLED and h.paper.holdings["496080"] == 0
+    h.ledger.check_invariant()
+
+
+async def test_paper_non_marketable_limit_waits(h):
+    h.paper.on_orderbook("496080", 26_110, 26_100)  # 매도호가가 지정가보다 높음
+    iid = h.intent(qty=2)
+    await h.ex.submit(h.approved(iid, qty=2))
+    await h.drain()
+    assert h.state(iid) is IntentState.ACCEPTED
+
+
 async def test_day_replay_ledger_matches_paper_to_the_won(h):
     iid = h.intent(qty=3)
     assert await h.ex.submit(h.approved(iid, qty=3)) is IntentState.ACCEPTED

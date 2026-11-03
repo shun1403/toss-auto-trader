@@ -122,11 +122,21 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
         for t, ok, c in ledger.conn.execute(
             "SELECT trigger, ok, created_at FROM reconciliation_runs ORDER BY id DESC LIMIT 5")
     ]
+    sched = config.strategy.schedule
+    t = now.timetz().replace(tzinfo=None)
+    upcoming = [c for c in sched.cycles() if c > t]
+    schedule = {
+        "next": datetime.combine(today, upcoming[0], tzinfo=KST).isoformat() if upcoming else None,
+        "first": sched.cycles()[0].strftime("%H:%M"), "last": sched.cycles()[-1].strftime("%H:%M"),
+        "count": len(sched.cycles()), "every_min": sched.decision_every_min if not sched.decision_times else None,
+        "decide_now_open": now.weekday() < 5 and risk.trading_window_start <= t < sched.approval_deadline,
+    }
     hb = ledger.get_state("heartbeat")
     hb_age = (now - datetime.fromisoformat(hb)).total_seconds() if hb else None
 
     return {
         "now": now.isoformat(),
+        "schedule": schedule,
         "symbol": risk.whitelist[0],
         "mode": effective_mode(config, ledger).value,
         "config_mode": config.app.mode.value,

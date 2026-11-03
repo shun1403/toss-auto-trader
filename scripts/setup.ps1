@@ -215,7 +215,7 @@ if ($missing) {
 }
 
 # ------------------------------------------------------------------ 9. 시작
-Step 9 "서비스 시작 (관찰 모드) · 대시보드"
+Step 9 "서비스 시작 · 대시보드"
 if (-not $missing) {
     & $nssm start toss-trader | Out-Null
     Start-Sleep -Seconds 3
@@ -234,7 +234,7 @@ Write-Host "==============================================" -ForegroundColor Gre
 Write-Host " 설치 완료" -ForegroundColor Green
 Write-Host "==============================================" -ForegroundColor Green
 Write-Host "  대시보드: 바탕화면 '자동매매 대시보드' (http://127.0.0.1:8765)"
-Write-Host "  지금은 '관찰' 모드입니다. 매일 15:00 근거 카드만 만들고 주문은 하지 않습니다."
+Write-Host "  처음 설치면 '관찰' 모드입니다(장중 15분마다 근거 카드만 만들고 주문은 안 함). 다시 실행한 경우 기존 모드 유지."
 Write-Host "  다음 단계: 며칠 지켜본 뒤 대시보드에서 '페이퍼'로 바꾸고 10거래일 운영 (docs\OPERATIONS.md)"
 Write-Host "  PC 설정 권장: 절전 끄기, 업데이트 사용 시간 08:00~21:00, 유선 네트워크 (README 참고)"
 Write-Host "  업데이트: update.bat 더블클릭"

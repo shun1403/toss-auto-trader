@@ -136,3 +136,16 @@ def test_select_account_prefers_configured_seq():
         select_account(accounts, preferred_seq=3)
     with pytest.raises(AccountSelectionError):
         select_account([Account(accountSeq=5, accountType="PENSION")])
+
+
+def test_non_whitelisted_candidate_is_reference_only():
+    from toss_trader.checks import CandidateCheck, CheckReport
+
+    ok = CandidateCheck(symbol="496080", price=25_395)
+    spread = CandidateCheck(symbol="495050", price=25_460, problems=["호가 스프레드 0.2163% > 0.2%"])
+    report = CheckReport(candidates=[ok, spread], whitelist={"496080"})
+    assert report.ok  # 화이트리스트(496080)만 결과에 반영
+    text = render_check(report)
+    assert "NG  495050" in text and "참고: 화이트리스트 밖 후보" in text and "결과: 통과" in text
+    ok.problems.append("x")
+    assert not report.ok

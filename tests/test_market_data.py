@@ -141,3 +141,23 @@ async def test_dispatcher_routes_and_survives_bad_messages(clock):
     task.cancel()
     assert (await cache.get_quote("496080")).price == 26_105
     assert orders == [{"orderId": "o1", "status": "PENDING"}]
+
+
+async def test_rest_quote_is_fresh_even_if_last_trade_was_minutes_ago(clock):
+    """거래가 뜸해 마지막 체결이 3분 전이어도, 방금 REST로 받은 현재가는 지연이 아니다."""
+    async def fetch(symbols):
+        return [Price(symbol=s, price=26_100, timestamp=clock() - timedelta(minutes=3)) for s in symbols]
+
+    cache = MarketDataCache(fetch_prices=fetch, max_age_sec=15, now=clock)
+    q = await cache.get_quote("496080")
+    assert (q.price, q.source, q.stale, q.at) == (26_100, "rest", False, clock())
+    assert not cache.is_delayed("496080")
+
+
+async def test_rest_quote_from_previous_day_is_stale(clock):
+    async def fetch(symbols):
+        return [Price(symbol=s, price=26_100, timestamp=clock() - timedelta(days=1)) for s in symbols]
+
+    cache = MarketDataCache(fetch_prices=fetch, max_age_sec=15, now=clock)
+    q = await cache.get_quote("496080")
+    assert q.stale and cache.is_delayed("496080")

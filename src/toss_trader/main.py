@@ -137,6 +137,7 @@ class TraderApp:
         now = self.now()
         self.ledger.set_state("heartbeat", now.isoformat())
         await self._handle_cancel_request()
+        await self._handle_decide_now()
         await self.approvals.process_granted()
         for j in self.jobs:
             key = (now.date(), j.name)
@@ -365,6 +366,26 @@ class TraderApp:
         n = await self.executor.cancel_open(side=None)
         self.notifier.warn("STOP_CANCEL_ALL", f"긴급정지 요청 처리: 미체결 {n}건 취소")
 
+    async def _handle_decide_now(self) -> None:
+        """대시보드 '지금 판단하기'. 거래 시간 안이고 미체결·승인 대기 주문이 없을 때만 바로 판단한다."""
+        req = self.ledger.get_state("decide_now_requested")
+        if not req:
+            return
+        self.ledger.set_state("decide_now_requested", None)
+        now = self.now()
+        if (now - datetime.fromisoformat(req)).total_seconds() > DECIDE_NOW_MAX_AGE_SEC:
+            return  # 트레이더가 꺼져 있던 동안의 오래된 요청
+        t = now.timetz().replace(tzinfo=None)
+        start, end = self.cfg.risk.trading_window_start, self.cfg.strategy.schedule.approval_deadline
+        if not start <= t < end:
+            self.notifier.warn("DECIDE_NOW_SKIPPED", f"지금 판단하기는 장중 {start:%H:%M}~{end:%H:%M}에만 됩니다")
+            return
+        if self.executor.intents_in(set(OPEN_STATES) | {IntentState.AWAITING_USER, IntentState.USER_APPROVED}):
+            self.notifier.warn("DECIDE_NOW_SKIPPED", "미체결·승인 대기 주문이 있어 다음 정규 판단을 기다립니다")
+            return
+        await self.reconcile(f"manual{t:%H%M}")
+        await self.run_decision()
+
     async def _auto_halts(self) -> None:
         today = self.now().date()
         quote = await self.gw.quote(self.symbol)
@@ -383,8 +404,10 @@ class TraderApp:
             order_attempts_last_minute=self._count_submitted(self.now() - timedelta(minutes=1)),
             ip_changed=self.ledger.get_state("ip_changed") == "1", forbidden=forbidden,
         )
-        for state, reason in evaluate_auto_halts(h, self.cfg.risk):
+        active = evaluate_auto_halts(h, self.cfg.risk)
+        for state, reason in active:
             self.kill.escalate(state, reason, today)
+        self.kill.auto_recover(active, self.now())  # 일시적 원인의 매수 중지는 원인이 사라지면 스스로 풀림
 
     async def _on_halt(self, state: HaltState, reason: str) -> None:
         self.kill.escalate(state, reason, self.now().date())
@@ -422,6 +445,10 @@ def restore_paper_state(paper: Any, executor: Executor) -> int:
 # ---------------------------------------------------------------- 실제 연결
 
 
+BOOK_MAX_AGE_SEC = 5
+DECIDE_NOW_MAX_AGE_SEC = 120
+
+
 class TossGateway:
     def __init__(self, client: Any, cache: Any, symbol_names: dict[str, str] | None = None):
         self.c = client
@@ -436,11 +463,14 @@ class TossGateway:
         return await self.cache.get_quote(symbol)
 
     async def top_of_book(self, symbol: str) -> tuple[int | None, int | None]:
+        # 실시간(WS) 호가가 5초 안쪽이면 그대로 쓴다. 체결마다 REST를 부르면 호출 한도에 걸려 API 오류가 쌓인다.
+        book = self.cache.orderbook(symbol)
+        if book and (datetime.now(KST) - book.at).total_seconds() <= BOOK_MAX_AGE_SEC:
+            return book.best_ask, book.best_bid
         try:
             ob = await self.c.get_orderbook(symbol)
             return ob.best_ask, ob.best_bid
         except Exception:
-            book = self.cache.orderbook(symbol)
             return (book.best_ask, book.best_bid) if book else (None, None)
 
     async def price_limits(self, symbol: str) -> tuple[int, int] | None:
@@ -552,6 +582,8 @@ async def run_service(config: Config, config_dir: Path, mode_arg: str | None) ->
                 msg = await tap.get()
                 try:  # 잘못된 프레임 하나로 이 작업이 죽으면 시세·주문 이벤트가 모두 멈춘다
                     ev = parse_ws_message(msg)
+                    if ev.kind == "orderbook" and ev.symbol and paper is not None:
+                        paper.on_orderbook(ev.symbol, ev.best_ask, ev.best_bid)
                     if ev.kind == "trade" and ev.symbol and ev.price is not None:
                         if paper is not None:
                             volume = (msg.get("data") or {}).get("volume") or 1

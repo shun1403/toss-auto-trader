@@ -64,10 +64,15 @@ class CheckReport:
     market_open_today: bool | None = None
     candidates: list[CandidateCheck] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    whitelist: set[str] = field(default_factory=set)  # 비어 있으면 모든 후보가 결과에 반영
+
+    def counts(self, c: CandidateCheck) -> bool:
+        """결과(통과/문제)에 반영되는 후보인지. 화이트리스트 밖 후보는 참고로만 보인다."""
+        return not self.whitelist or c.symbol in self.whitelist
 
     @property
     def ok(self) -> bool:
-        return not self.errors and all(c.ok for c in self.candidates)
+        return not self.errors and all(c.ok for c in self.candidates if self.counts(c))
 
 
 async def run_check(
@@ -78,7 +83,7 @@ async def run_check(
     today: date,
     preferred_account_seq: int | None = None,
 ) -> CheckReport:
-    report = CheckReport()
+    report = CheckReport(whitelist=set(risk.whitelist))
     try:
         accounts = await client.get_accounts()
         report.account_count = len(accounts)
@@ -165,7 +170,8 @@ def render_check(report: CheckReport) -> str:
     ]
     for c in report.candidates:
         mark = "OK " if c.ok else "NG "
-        lines.append(f"{mark} {c.symbol} {c.name or ''}".rstrip())
+        note = "" if report.counts(c) else "  (참고: 화이트리스트 밖 후보 — 결과에 반영 안 함)"
+        lines.append(f"{mark} {c.symbol} {c.name or ''}".rstrip() + note)
         lines.append(
             f"    현재가 {_fmt(c.price)} · 거래대금 {_fmt(c.traded_value)} · securityType {_fmt(c.security_type)}"
             f" · leverageFactor {_fmt(c.leverage_factor)}"
