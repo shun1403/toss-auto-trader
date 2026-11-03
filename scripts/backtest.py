@@ -5,6 +5,7 @@
 - Timestral 롤링 예측: data/forecasts_rolling.csv(선택, forecast/rolling.py 결과).
 - `--emit-forecast-inputs DIR`: 롤링 예측용 입력 JSON을 5거래일 간격으로 만든다(그 시점까지 데이터만).
 - `--start auto|YYYY-MM-DD`: 평가 시작일. auto는 KOSPI·수급·SPY가 모두 갖춰지고 지표 기간이 지난 첫날.
+- `--compare`: 매매 방식 비교(지금 전략 vs 평균 회귀 vs 돌파 매매 vs 그냥 보유). 잠금 파일은 건드리지 않음
 - `--sweep`: 개발 구간에서만 설정 조합을 비교한다(검증 구간·잠금 파일은 건드리지 않음). `--grid FILE.json`으로 조합 지정
   예: {"exit.stop_loss_pct": ["3", "5"], "sizing.max_position_pct": ["50", "100"]}
 """
@@ -97,6 +98,7 @@ def main() -> int:
     p.add_argument("--step", type=int, default=5)
     p.add_argument("--start", default=None, help="auto 또는 YYYY-MM-DD (기본: 데이터 처음부터)")
     p.add_argument("--sweep", action="store_true", help="개발 구간 파라미터 탐색(검증 구간 미사용)")
+    p.add_argument("--compare", action="store_true", help="매매 방식 비교(추세·평균 회귀·돌파·보유)")
     p.add_argument("--grid", default=None, help="탐색 조합 JSON 파일")
     args = p.parse_args()
     config = load_config(args.config_dir)
@@ -112,6 +114,14 @@ def main() -> int:
     elif args.start:
         start = date.fromisoformat(args.start)
         notes.append(f"평가 시작일 지정: {start}")
+    if args.compare:
+        from toss_trader.strategy_compare import write_compare_report
+
+        path = write_compare_report(data, config.strategy, config.risk, Path(args.reports_dir),
+                                    commission_rate=Decimal(args.commission), warmup=args.warmup, start=start,
+                                    notes=notes)
+        print(f"비교 보고서: {path}")
+        return 0
     if args.sweep:
         grid = json.loads(Path(args.grid).read_text(encoding="utf-8")) if args.grid else None
         path = write_sweep_report(data, config.strategy, config.risk, Path(args.reports_dir),
