@@ -160,3 +160,44 @@ def test_auto_halts_use_pct_limits():
     assert evaluate_auto_halts(health(equity=185_000, peak_equity=200_000, realized_pnl_today=-5_999), pct) == []
     out = evaluate_auto_halts(health(equity=180_000, peak_equity=200_000, realized_pnl_today=-6_000), pct)
     assert {s for s, _ in out} == {HaltState.HALT_ALL, HaltState.HALT_BUY_TODAY}
+
+
+def _ks(tmp_path):
+    ledger = Ledger.open(tmp_path / "k.sqlite3")
+    return ledger, KillSwitch(ledger, tmp_path / "KILL")
+
+
+def test_transient_halt_buy_recovers_after_10_quiet_minutes(tmp_path):
+    ledger, ks = _ks(tmp_path)
+    t = datetime(2026, 11, 3, 10, 0, tzinfo=KST)
+    ks.escalate(HaltState.HALT_BUY, "API_ERRORS 연속 3회", t.date())
+    assert ks.auto_recover([(HaltState.HALT_BUY, "API_ERRORS 연속 3회")], t) is None  # 아직 원인 있음
+    assert ks.auto_recover([], t + timedelta(minutes=1)) is None  # 조용해지기 시작
+    assert ks.auto_recover([], t + timedelta(minutes=6)) is None
+    assert ks.auto_recover([(HaltState.HALT_BUY, "CLOCK_SKEW +3.0s")], t + timedelta(minutes=8)) is None  # 다시 생김
+    assert ks.auto_recover([], t + timedelta(minutes=9)) is None
+    assert ks.halt_state(t.date()) is HaltState.HALT_BUY
+    assert ks.auto_recover([], t + timedelta(minutes=19, seconds=1)) == "API_ERRORS 연속 3회"
+    assert ks.halt_state(t.date()) is HaltState.NONE
+    assert ledger.conn.execute("SELECT COUNT(*) FROM alerts WHERE code='AUTO_RESUMED'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("reason", ["PUBLIC_IP_CHANGED", "UNKNOWN_ORDER 300s", "ORDER_RATE 4/분"])
+def test_non_transient_halt_buy_needs_human(tmp_path, reason):
+    _, ks = _ks(tmp_path)
+    t = datetime(2026, 11, 3, 10, 0, tzinfo=KST)
+    ks.escalate(HaltState.HALT_BUY, reason, t.date())
+    ks.auto_recover([], t)
+    assert ks.auto_recover([], t + timedelta(hours=2)) is None
+    assert ks.halt_state(t.date()) is HaltState.HALT_BUY
+
+
+def test_halt_all_and_kill_never_auto_recover(tmp_path):
+    _, ks = _ks(tmp_path)
+    t = datetime(2026, 11, 3, 10, 0, tzinfo=KST)
+    ks.escalate(HaltState.HALT_ALL, "API_ERRORS 연속 3회", t.date())
+    ks.auto_recover([], t)
+    assert ks.auto_recover([], t + timedelta(hours=1)) is None
+    _, ks2 = _ks(tmp_path / "b")
+    ks2.activate("test")
+    assert ks2.auto_recover([], t + timedelta(hours=1)) is None

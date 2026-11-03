@@ -24,7 +24,8 @@ param(
     [switch]$SkipService,
     [switch]$SkipTasks,
     [switch]$WithTelegram,   # Task 19: secrets.env에 TELEGRAM_BOT_TOKEN·TELEGRAM_CHAT_ID를 채운 뒤
-    [switch]$SkipPowerTips
+    [switch]$SkipPowerTips,
+    [switch]$ResetServicePassword   # 암호를 묻지 않고 새 임의 암호로 바꿔 서비스·예약 작업을 다시 등록(update.bat이 사용)
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,6 +44,14 @@ $Pythonw = Join-Path (Split-Path $Python) "pythonw.exe"
 Write-Step "1. 전용 사용자 확인 ($ServiceUser)"
 if (-not (Get-LocalUser -Name $ServiceUser -ErrorAction SilentlyContinue)) {
     throw "로컬 사용자 '$ServiceUser'가 없습니다. setup.bat으로 설치하면 자동으로 만들어집니다."
+}
+if (-not $Credential -and $ResetServicePassword) {
+    # trader는 사람이 로그인하지 않는 계정이라 암호를 아무도 모른다. 새 임의 암호로 바꾸고 그 암호로 전부 다시 등록한다.
+    Add-Type -AssemblyName System.Web
+    $secure = ConvertTo-SecureString ([System.Web.Security.Membership]::GeneratePassword(24, 4)) -AsPlainText -Force
+    Set-LocalUser -Name $ServiceUser -Password $secure
+    $Credential = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$ServiceUser", $secure)
+    Write-Host "  '$ServiceUser' 암호를 새 임의 암호로 바꿨습니다"
 }
 if (-not $Credential) {
     $Credential = Get-Credential -UserName "$env:COMPUTERNAME\$ServiceUser" -Message "서비스·예약 작업을 실행할 '$ServiceUser' 계정 암호"

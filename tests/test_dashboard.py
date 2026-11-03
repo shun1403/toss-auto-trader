@@ -120,3 +120,23 @@ def test_classify_via_dashboard(server):
     qid = ledger.quarantine_deposit(1_000, "x")
     assert req(srv, "POST", "/api/action/classify", {"id": qid, "kind": "dividend"}, {"X-CSRF-Token": token})[0] == 200
     assert ledger.unclassified_quarantine() == []
+
+
+def test_snapshot_schedule_and_decide_now_window(demo):
+    config, base = demo
+    ledger = Ledger.open(config.app.paths.db_path)
+    s = snapshot(config, ledger, NOW, base / "config")  # 15:03
+    assert s["schedule"]["next"] is None and s["schedule"]["first"] == "09:15" and s["schedule"]["every_min"] == 15
+    assert s["schedule"]["decide_now_open"] is True  # 15:10 마감 전
+    s2 = snapshot(config, ledger, NOW.replace(hour=10, minute=7), base / "config")
+    assert s2["schedule"]["next"].startswith("2026-11-03T10:15")
+    s3 = snapshot(config, ledger, NOW.replace(hour=16), base / "config")
+    assert s3["schedule"]["decide_now_open"] is False
+
+
+def test_decide_now_action_sets_request(server):
+    srv, token, config = server
+    status, body = req(srv, "POST", "/api/action/decide_now", {}, {"X-CSRF-Token": token})
+    assert status == 200, body
+    ledger = Ledger.open(config.app.paths.db_path)
+    assert ledger.get_state("decide_now_requested") == NOW.isoformat()

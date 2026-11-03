@@ -70,6 +70,10 @@ class DashboardActions:
                 ledger.set_state("mode", mode)
                 ledger.log_event("INFO", "MODE_CHANGED", f"dashboard {mode}")
                 return True, f"모드: {mode} (페이퍼↔실주문 전환은 트레이더 재시작 필요)"
+            if action == "decide_now":
+                ledger.set_state("decide_now_requested", self.now().isoformat())
+                ledger.log_event("INFO", "DECIDE_NOW_REQUESTED", "dashboard")
+                return True, "트레이더에 판단을 요청했습니다. 몇 초 뒤 근거 카드가 새로 나옵니다."
             if action in ("approve", "reject"):
                 ex = Executor(ledger, port=None, now=self.now)  # type: ignore[arg-type]
 

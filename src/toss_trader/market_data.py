@@ -1,7 +1,8 @@
 """시세 캐시와 최신성 판단 (Task 5-4).
 
 - WS 체결이 `max_age_sec`(15초) 안이면 그 값을 쓴다.
-- 오래됐으면 REST `prices`로 보완하고, 그것도 실패하면 `stale=True`("지연")로 돌려준다.
+- 오래됐으면(체결이 뜸한 경우 포함) REST `prices`로 보완한다. REST 값은 받은 시각 기준으로 새 값이다.
+  REST도 실패하거나 마지막 체결이 오늘이 아니면 `stale=True`("지연")로 돌려준다.
 - 이벤트 시각이 현재 값보다 이른 체결·호가(역순 도착)는 무시한다.
 """
 
@@ -125,8 +126,11 @@ class MarketDataCache:
         try:
             prices = await self._fetch([symbol])
             p = next(p for p in prices if p.symbol == symbol)
-            q = Quote(symbol, p.price, p.timestamp or self._now(), "rest", False)
-            if self._fresh(q):
+            # REST 응답은 지금 받은 값이다. p.timestamp는 '마지막 체결 시각'이라 거래가 뜸하면 몇 분 전일 수 있는데,
+            # 그렇다고 시세가 지연된 것은 아니다. 단 마지막 체결이 오늘이 아니면(거래 없음·정지) 지연으로 본다.
+            now = self._now()
+            if p.price is not None and (p.timestamp is None or p.timestamp.astimezone(KST).date() == now.date()):
+                q = Quote(symbol, p.price, now, "rest", False)
                 self._quotes[symbol] = q
                 self._delayed.discard(symbol)
                 return q

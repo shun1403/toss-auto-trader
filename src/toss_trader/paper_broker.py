@@ -1,6 +1,8 @@
 """페이퍼 브로커 (Task 11-1). 실제 브로커와 같은 주문 포트(`OrderPort`)를 구현한다.
 
-- 지정가 매수는 실시간 체결가가 지정가 **미만**일 때만 체결한다(같은 가격은 미체결, 보수적).
+- 접수 시점에 바로 체결될 가격(매수 지정가 ≥ 최우선 매도호가, 매도 지정가 ≤ 최우선 매수호가)이면 즉시 체결한다.
+  실제로도 이런 주문은 상대 호가를 바로 가져간다. 호가를 모르면(WS 호가 미수신) 아래 규칙만 쓴다.
+- 대기 중인 지정가 매수는 실시간 체결가가 지정가 **미만**일 때만 체결한다(같은 가격은 미체결, 보수적).
   매도는 체결가가 지정가 **초과**일 때 체결한다.
 - 체결 수량은 들어온 체결량만큼(부분 체결). 수수료는 누적 체결대금 × 수수료율(올림)의 누적값.
 - `clientOrderId` 10분 멱등성, 반대 방향 미체결 거부, 장 종료 시 DAY 주문 자동 취소를 흉내 낸다.
@@ -79,6 +81,7 @@ class PaperBroker:
     in_progress_responses: int = 0
     reject_next: str | None = None
     listeners: list[Callable[[Order], Any]] = field(default_factory=list)
+    books: dict[str, tuple[int | None, int | None]] = field(default_factory=dict)  # 종목 → (매도1호가, 매수1호가)
     # 재시작해도 이전 실행의 주문번호와 겹치지 않도록 실행마다 다른 접두어를 쓴다
     id_prefix: str = field(default_factory=lambda: "P" + uuid.uuid4().hex[:6])
     _ids: Any = field(default_factory=lambda: itertools.count(1))
@@ -119,6 +122,11 @@ class PaperBroker:
         order = _PaperOrder(self._next_id(), key, dict(payload), now)
         self.orders[order.order_id] = order
         self._emit(order)
+        ask, bid = self.books.get(order.symbol, (None, None))
+        if (order.side == "BUY" and ask is not None and ask <= order.price) or (
+            order.side == "SELL" and bid is not None and bid >= order.price
+        ):
+            self._fill(order, order.qty)  # 바로 체결될 가격의 지정가
         if self.lose_next_ack:
             self.lose_next_ack = False
             raise UnknownOutcomeError("ReadTimeout")
@@ -163,19 +171,25 @@ class PaperBroker:
             if fill <= 0:
                 continue
             volume -= fill
-            amount = fill * o.price  # 지정가에 체결
-            o.filled_qty += fill
-            o.filled_amount += amount
-            new_comm = estimate_commission(o.filled_amount, self.commission_rate)
-            d_comm, o.commission = new_comm - o.commission, new_comm
-            if o.side == "BUY":
-                self.cash -= amount + d_comm
-                self.holdings[symbol] = self.holdings.get(symbol, 0) + fill
-            else:
-                self.cash += amount - d_comm
-                self.holdings[symbol] -= fill
-            o.status = OrderStatus.FILLED if o.filled_qty == o.qty else OrderStatus.PARTIAL_FILLED
-            self._emit(o)
+            self._fill(o, fill)
+
+    def on_orderbook(self, symbol: str, best_ask: int | None, best_bid: int | None) -> None:
+        self.books[symbol] = (best_ask, best_bid)
+
+    def _fill(self, o: _PaperOrder, fill: int) -> None:
+        amount = fill * o.price  # 지정가에 체결
+        o.filled_qty += fill
+        o.filled_amount += amount
+        new_comm = estimate_commission(o.filled_amount, self.commission_rate)
+        d_comm, o.commission = new_comm - o.commission, new_comm
+        if o.side == "BUY":
+            self.cash -= amount + d_comm
+            self.holdings[o.symbol] = self.holdings.get(o.symbol, 0) + fill
+        else:
+            self.cash += amount - d_comm
+            self.holdings[o.symbol] -= fill
+        o.status = OrderStatus.FILLED if o.filled_qty == o.qty else OrderStatus.PARTIAL_FILLED
+        self._emit(o)
 
     def close_market(self) -> None:
         """정규장 종료: DAY 주문 미체결분 자동 취소."""
