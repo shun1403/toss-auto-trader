@@ -156,6 +156,8 @@ class TraderApp:
             await self._auto_halts()
 
     async def on_trade(self, symbol: str, price: int, at: datetime) -> None:
+        if self.cfg.strategy.entry.rule != "trend":
+            return  # 돌파 매매는 장중 손절 대신 판단 시각마다 직전 M일 최저가 이탈을 본다(백테스트와 같은 규칙)
         pos = self.ledger.position(symbol)
         if pos.qty <= 0:
             return

@@ -133,6 +133,22 @@ class TrendRule(_Strict):
     ma_long: int = 60
 
 
+class EntryRule(_Strict):
+    """매수·매도 방식. trend = 추세 추종(v1.0.0), breakout = 돌파 매매(직전 N일 최고가 돌파 매수, 직전 M일 최저가 이탈 매도)."""
+
+    rule: Literal["trend", "breakout"] = "trend"
+    breakout_high_days: int = 20
+    breakout_exit_low_days: int = 10
+    market_filter: bool = True  # L2 시장 흐름을 매수 조건에 넣을지(끄면 참고로만 표시)
+
+    @model_validator(mode="after")
+    def _check(self) -> EntryRule:
+        for name in ("breakout_high_days", "breakout_exit_low_days"):
+            if not 5 <= getattr(self, name) <= 120:
+                raise ValueError(f"{name}는 5~120일")
+        return self
+
+
 class KospiRegimeRule(_Strict):
     status: EvidenceStatus = "active"
     ma: int = 60
@@ -275,6 +291,7 @@ def _minutes(t: time) -> int:
 
 class StrategyConfig(_Strict):
     version: str = "1.0.0"
+    entry: EntryRule = EntryRule()
     trend: TrendRule = TrendRule()
     market: MarketRules = MarketRules()
     forecast: ForecastRule = ForecastRule()

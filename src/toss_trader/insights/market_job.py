@@ -35,6 +35,8 @@ ANNUALIZATION = math.sqrt(252)
 class DailyBar:
     date: date
     close: Decimal
+    high: Decimal | None = None
+    low: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,8 @@ class MarketSnapshot:
     etf_ma20: Decimal | None
     etf_ma60: Decimal | None
     input_hash: str
+    etf_high_entry: Decimal | None = None  # 직전 N일 최고가(돌파 매매 매수선)
+    etf_low_exit: Decimal | None = None  # 직전 M일 최저가(돌파 매매 매도선)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
@@ -86,6 +90,8 @@ class MarketSnapshot:
             "etf_last_close": _s(self.etf_last_close),
             "etf_ma20": _s(self.etf_ma20),
             "etf_ma60": _s(self.etf_ma60),
+            "etf_high_entry": _s(self.etf_high_entry),
+            "etf_low_exit": _s(self.etf_low_exit),
             "items": {k: {kk: _s(vv) for kk, vv in asdict(v).items()} for k, v in self.items.items()},
             "extra": {k: _s(v) for k, v in self.extra.items()},
         }
@@ -210,8 +216,18 @@ def compute_snapshot(inp: MarketInputs, cfg: StrategyConfig, *, generated_at: da
         etf_ma20=moving_average(etf_closes, cfg.trend.ma_short),
         etf_ma60=moving_average(etf_closes, cfg.trend.ma_long),
         input_hash=_hash_inputs(inp),
+        etf_high_entry=_extreme([b.high for b in etf], cfg.entry.breakout_high_days, max),
+        etf_low_exit=_extreme([b.low for b in etf], cfg.entry.breakout_exit_low_days, min),
         extra={"usdkrw": inp.usdkrw_now},
     )
+
+
+def _extreme(values: list[Decimal | None], n: int, fn) -> Decimal | None:
+    """직전 n개(오늘 제외 — etf는 이미 D-1까지) 값의 최대·최소. 고가·저가가 빠진 날이 있으면 None."""
+    last = values[-n:]
+    if len(last) < n or any(v is None for v in last):
+        return None
+    return fn(last)
 
 
 def _hash_inputs(inp: MarketInputs) -> str:
@@ -262,7 +278,7 @@ async def fetch_daily_bars(fetch_page, count: int) -> list[DailyBar]:
         page = await fetch_page(before)
         for c in page.candles:
             d = c.time.date() if isinstance(c.time, datetime) else c.time
-            out[d] = DailyBar(d, Decimal(c.close))
+            out[d] = DailyBar(d, Decimal(c.close), Decimal(c.high), Decimal(c.low))
         if not page.next_before or not page.candles or page.next_before == before:
             break
         before = page.next_before

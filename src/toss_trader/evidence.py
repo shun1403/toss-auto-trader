@@ -1,11 +1,14 @@
 """매수 근거 판정·결합과 근거 카드 (계획서 6.3·6.8·6.9·6.10, Task 9).
 
 원칙
-- 추세(L1)는 필수다. 실패하면 다른 근거와 무관하게 HOLD.
+- 추세(L1)는 필수다. 실패하면 다른 근거와 무관하게 HOLD. 방식은 `entry.rule`로 고른다:
+  trend = 현재가 > MA20 > MA60, breakout = 현재가 > 직전 N일 최고가(돌파 매매).
 - 뉴스(V1)·이벤트(V2)·종목 상태(V3)는 거부권만 가진다. 청산을 일으키지도 않는다.
 - shadow 근거는 계산·기록만 하고 판단에 쓰지 않는다.
 - 데이터가 없거나 오래되면 그 근거는 "실패"다. 필수 근거가 실패하면 HOLD.
-- 청산(보유 중)은 단순한 가격 규칙(MA20 이탈, −3% 손절, 검증 후 Timestral)으로만 한다.
+- 청산(보유 중)은 단순한 가격 규칙으로만 한다. trend: MA20 이탈, −3% 손절, 검증 후 Timestral.
+  breakout: 직전 M일 최저가 이탈.
+- `entry.market_filter = false`면 L2(시장 흐름)는 참고로만 표시한다.
 
 이 모듈은 주문 API에 접근하지 않는다. 판단 결과(`Dossier`)만 만든다.
 """
@@ -14,7 +17,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -141,17 +144,42 @@ def _big_krw(v: Any) -> str:
 # ---------------------------------------------------------------- 계층별 판정
 
 
-def judge_trend(inp: EvidenceInputs, market: dict[str, Any] | None) -> LayerResult:
+def _gap(price: int, target: Decimal) -> str:
+    """매수선까지 남은 거리. 예: '+1,575원(+6.0%) 오르면'"""
+    d = target - price
+    return f"{_won(d)}원(+{d / price * 100:.1f}%) 더 오르면 통과"
+
+
+def judge_breakout(inp: EvidenceInputs, market: dict[str, Any] | None, cfg: StrategyConfig) -> LayerResult:
+    n = cfg.entry.breakout_high_days
+    price = inp.quote.price if not inp.quote.stale else None
+    high = _dec(market.get("etf_high_entry")) if market else None
+    if price is None or high is None:
+        return LayerResult("L1", "L1 돌파", "active", None, detail=f"현재가 또는 직전 {n}일 최고가 없음")
+    passed = Decimal(price) > high
+    text = f"현재가 {_won(price)} {'>' if passed else '≤'} 직전 {n}일 최고가 {_won(high)}"
+    if not passed:
+        text += f" · {_gap(price, high + 1)}"
+    return LayerResult("L1", "L1 돌파", "active", passed, value=text,
+                       data_time=inp.quote.at.isoformat() if inp.quote.at else None)
+
+
+def judge_trend(inp: EvidenceInputs, market: dict[str, Any] | None, cfg: StrategyConfig | None = None) -> LayerResult:
+    if cfg is not None and cfg.entry.rule == "breakout":
+        return judge_breakout(inp, market, cfg)
     price = inp.quote.price if not inp.quote.stale else None
     ma20 = _dec(market.get("etf_ma20")) if market else None
     ma60 = _dec(market.get("etf_ma60")) if market else None
     if price is None or ma20 is None or ma60 is None:
         return LayerResult("L1", "L1 추세", "active", None, detail="현재가 또는 이동평균 없음")
     passed = Decimal(price) > ma20 and ma20 > ma60
+    text = (f"현재가 {_won(price)} {'>' if price > ma20 else '≤'} MA20 {_won(ma20)} · "
+            f"MA20 {_won(ma20)} {'>' if ma20 > ma60 else '≤'} MA60 {_won(ma60)}")
+    if price <= ma20:
+        text += f" · 현재가가 MA20보다 {_gap(price, ma20 + 1).replace(' 통과', '')}"
     return LayerResult(
         "L1", "L1 추세", "active", passed,
-        value=f"현재가 {_won(price)} {'>' if price > ma20 else '≤'} MA20 {_won(ma20)} · "
-              f"MA20 {_won(ma20)} {'>' if ma20 > ma60 else '≤'} MA60 {_won(ma60)}",
+        value=text,
         data_time=inp.quote.at.isoformat() if inp.quote.at else None,
     )
 
@@ -289,13 +317,15 @@ def judge_stock(inp: EvidenceInputs) -> LayerResult:
 def decide(inp: EvidenceInputs, cfg: StrategyConfig) -> Dossier:
     market = inp.market.data if inp.market.ok else None
     layers = {
-        "L1": judge_trend(inp, market),
+        "L1": judge_trend(inp, market, cfg),
         "L2": judge_market(market, cfg),
         "L3": judge_forecast(inp, cfg),
         "V1": judge_news(inp),
         "V2": judge_events(inp),
         "V3": judge_stock(inp),
     }
+    if not cfg.entry.market_filter:  # 시장 흐름은 참고로만
+        layers["L2"] = replace(layers["L2"], status="shadow")
     reasons: list[str] = []
     qty = limit = None
 
@@ -307,6 +337,8 @@ def decide(inp: EvidenceInputs, cfg: StrategyConfig) -> Dossier:
             reasons.append("PRICE_STALE")
         for key in ("L1", "L2"):
             r = layers[key]
+            if r.status == "shadow":
+                continue
             if r.passed is None:
                 reasons.append(f"{key}_NO_DATA")
             elif not r.passed:
@@ -359,11 +391,16 @@ def _decide_exit(
 ) -> tuple[Decision, int | None, int | None]:
     price = inp.quote.price if not inp.quote.stale else None
     rules = cfg.exit
-    if price is not None and inp.avg_cost is not None:
+    if cfg.entry.rule == "breakout":
+        low = _dec(market.get("etf_low_exit")) if market else None
+        if price is not None and low is not None and Decimal(price) < low:
+            reasons.append("EXIT_BREAKDOWN")
+    elif price is not None and inp.avg_cost is not None:
         if Decimal(price) <= inp.avg_cost * (1 - rules.stop_loss_pct / 100):
             reasons.append("STOP_LOSS")
     ma20 = _dec(market.get("etf_ma20")) if market else None
-    if rules.exit_below_ma_short and price is not None and ma20 is not None and Decimal(price) < ma20:
+    if (cfg.entry.rule == "trend" and rules.exit_below_ma_short and price is not None and ma20 is not None
+            and Decimal(price) < ma20):
         reasons.append("EXIT_TREND")
     n = rules.forecast_exit_consecutive_days
     if (

@@ -153,7 +153,7 @@ def run_backtest(
     k_dates = [k.date for k in data.kospi]
     f_dates = [f.date for f in data.flows]
     s_dates = [s.date for s in data.spy]
-    closes = [DailyBar(b.date, b.close) for b in bars]
+    closes = [DailyBar(b.date, b.close, b.high, b.low) for b in bars]
     news_pass = _ok({"status": "OK", "market_risk": "LOW", "summary": "백테스트: 뉴스 제외", "drivers": []}, "news")
     calendar = data.events or EventCalendar(updated=start, events=[])
 
@@ -185,8 +185,8 @@ def run_backtest(
         close = int(bar.close)
         tick = tick_size(close, is_etf=True)
 
-        # 장중 손절 (매수 다음 날부터)
-        if qty > 0 and entry is not None and entry["date"] < t:
+        # 장중 손절 (매수 다음 날부터). 돌파 매매는 손절 대신 직전 M일 최저가 이탈로 판다(종가 판단)
+        if qty > 0 and entry is not None and entry["date"] < t and cfg.entry.rule == "trend":
             stop = Decimal(cost_basis) / qty * (1 - cfg.exit.stop_loss_pct / 100)
             if bar.low <= stop:
                 stop_px = round_to_tick(int(stop), is_etf=True, direction="down")
@@ -565,11 +565,11 @@ def analysis_lines(title: str, data: BacktestData, res: BacktestResult, start: d
 
 # ---------------------------------------------------------------- 개발 구간 파라미터 탐색
 
+# v1.1.0 결정용: 방식(추세·돌파) × 시장 흐름 필터 × 한 번에 사는 비중
 DEFAULT_GRID: dict[str, list[Any]] = {
-    "exit.stop_loss_pct": ["3", "5", "7"],
-    "trend.ma_short": [10, 20],
-    "trend.ma_long": [60, 120],
-    "sizing.max_position_pct": ["50", "100"],
+    "entry.rule": ["trend", "breakout"],
+    "entry.market_filter": [True, False],
+    "sizing.max_position_pct": ["50", "70", "100"],
 }
 
 
