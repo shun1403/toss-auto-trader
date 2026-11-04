@@ -45,28 +45,31 @@ class UsBar:
     high: float
     low: float
     close: float
+    volume: float = 0.0  # 예전 파일(거래량 열 없음)은 0
 
 
-def save_us_minutes(path: Path, rows: list[tuple[datetime, Decimal, Decimal, Decimal, Decimal]]) -> None:
+def save_us_minutes(path: Path, rows: list[tuple]) -> None:
+    """rows: (시각, 시가, 고가, 저가, 종가[, 거래량])."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["datetime", "open", "high", "low", "close"])
-        for at, o, h, lo, c in rows:
-            w.writerow([at.isoformat(), o, h, lo, c])
+        w.writerow(["datetime", "open", "high", "low", "close", "volume"])
+        for at, o, h, lo, c, *v in rows:
+            w.writerow([at.isoformat(), o, h, lo, c, v[0] if v else ""])
 
 
 def load_us_minutes(path: Path) -> list[UsBar]:
     with path.open(encoding="utf-8") as f:
         return [UsBar(datetime.fromisoformat(r["datetime"]).astimezone(ET), float(r["open"]), float(r["high"]),
-                      float(r["low"]), float(r["close"])) for r in csv.DictReader(f)]
+                      float(r["low"]), float(r["close"]), float(r.get("volume") or 0))
+                for r in csv.DictReader(f)]
 
 
 def us_days(bars: list[UsBar]) -> dict[date, list[UsBar]]:
     """정규장(09:30~16:00, 뉴욕) 봉만 날짜별로."""
     out: dict[date, list[UsBar]] = {}
     for b in sorted(bars, key=lambda b: b.at):
-        b = UsBar(b.at.astimezone(ET), b.open, b.high, b.low, b.close)
+        b = UsBar(b.at.astimezone(ET), b.open, b.high, b.low, b.close, b.volume)
         if OPEN <= b.at.time() < CLOSE:
             out.setdefault(b.at.date(), []).append(b)
     return out
