@@ -5,6 +5,7 @@
 - Timestral 롤링 예측: data/forecasts_rolling.csv(선택, forecast/rolling.py 결과).
 - `--emit-forecast-inputs DIR`: 롤링 예측용 입력 JSON을 5거래일 간격으로 만든다(그 시점까지 데이터만).
 - `--start auto|YYYY-MM-DD`: 평가 시작일. auto는 KOSPI·수급·SPY가 모두 갖춰지고 지표 기간이 지난 첫날.
+- `--us-intraday`: 미장 단타 백테스트(SPY·QQQ·NVDA·TSLA 등, data/<티커>_1m.csv 필요). --us-symbols, --us-commission
 - `--short-term`: 단기 매매 후보 비교(장중 5가지 + 하루씩 2가지, 숫자 고정). 1분봉과 일봉 둘 다 사용
 - `--intraday`: 단타(시가 범위 돌파) 백테스트. data/496080_1m.csv(backfill.py --minutes 496080) 필요
 - `--compare`: 매매 방식 비교(지금 전략 vs 평균 회귀 vs 돌파 매매 vs 그냥 보유). 잠금 파일은 건드리지 않음
@@ -128,9 +129,29 @@ def main() -> int:
     p.add_argument("--compare", action="store_true", help="매매 방식 비교(추세·평균 회귀·돌파·보유)")
     p.add_argument("--intraday", action="store_true", help="단타(시가 범위 돌파) 백테스트 — 1분봉 필요")
     p.add_argument("--short-term", action="store_true", help="단기 매매 후보 비교 — 1분봉·일봉 필요")
+    p.add_argument("--us-intraday", action="store_true", help="미장 단타 백테스트 — 미국 종목 1분봉 필요")
+    p.add_argument("--us-symbols", default="SPY,QQQ,NVDA,TSLA")
+    p.add_argument("--us-commission", default="0.001", help="미국 주식 수수료율(한 번에). GET /commissions로 확인한 값")
+    p.add_argument("--us-slippage-bps", default="3", help="시장가 체결 불리분(bp, 사고팔 때마다)")
     p.add_argument("--grid", default=None, help="탐색 조합 JSON 파일")
     args = p.parse_args()
     config = load_config(args.config_dir)
+    if args.us_intraday:
+        from toss_trader.us_intraday import load_us_minutes, write_us_intraday_report
+
+        data_us = {}
+        for sym in [s.strip() for s in args.us_symbols.split(",") if s.strip()]:
+            mp = Path(args.data_dir) / f"{sym}_1m.csv"
+            if mp.exists():
+                data_us[sym] = load_us_minutes(mp)
+            else:
+                print(f"{sym}: 1분봉 파일 없음 → backfill.py --out {args.data_dir} --minutes {sym}")
+        if not data_us:
+            return 1
+        path = write_us_intraday_report(data_us, Path(args.reports_dir), commission=float(args.us_commission),
+                                        slippage_bps=float(args.us_slippage_bps))
+        print(f"미장 단타 보고서: {path}")
+        return 0
     if args.intraday:
         from toss_trader.intraday import load_minutes_csv, write_intraday_report
 
