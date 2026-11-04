@@ -2,7 +2,7 @@
 
     .venv\\Scripts\\python.exe scripts\\set_profile.py stable       ← 안정형 (v1.0.0 추세 추종, default도 같음)
     .venv\\Scripts\\python.exe scripts\\set_profile.py aggressive   ← 공격형 (v1.1.0a 돌파 매매)
-    .venv\\Scripts\\python.exe scripts\\set_profile.py hold         ← 보유형 (v1.2.0h 그냥 보유)
+    .venv\\Scripts\\python.exe scripts\\set_profile.py hold         ← 보유형 (v1.2.1h 그냥 보유)
 
 관리자 권한 창에서 실행한다(설정 폴더 쓰기·서비스 재시작). 페이퍼·관찰 모드에서는 대시보드에서도 바꿀 수 있다.
 """

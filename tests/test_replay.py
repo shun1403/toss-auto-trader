@@ -480,7 +480,7 @@ async def test_profile_request_applies_and_restarts(tmp_path):
     await w.tick_at(10, 0, 1)
     assert w.app.restart_requested and w.alerts("PROFILE_CHANGED") == 1
     c = load_config(tmp_path / "config")
-    assert c.strategy.entry.rule == "hold" and c.strategy.version == "1.2.0h"
+    assert c.strategy.entry.rule == "hold" and c.strategy.version == "1.2.1h"
 
 
 async def test_profile_request_refused_in_live_mode(tmp_path):

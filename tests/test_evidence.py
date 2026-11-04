@@ -393,3 +393,12 @@ def test_hold_never_sells_by_strategy():
     m["etf_ma20"] = "30000"  # 20일선 아래, −10% 손실이어도
     d = decide(inputs(market=ok(m, "market"), position_qty=3, avg_cost=Decimal("29000")), HOLD)
     assert d.decision is Decision.HOLD and d.reason_codes == ["ALREADY_HELD"]
+
+
+def test_news_veto_off_makes_news_reference_only():
+    hold = StrategyConfig.model_validate({"entry": {"rule": "hold", "market_filter": False},
+                                          "veto": {"news_veto": False}})
+    d = decide(inputs(news=ok(news_data("HIGH"), "news")), hold)
+    assert d.decision is Decision.BUY and d.layers["V1"].status == "shadow"
+    assert "V2_EVENT_DAY" in decide(inputs(events=EventCheck(True, ["FOMC_RESULT"], None, updated=date(2026, 10, 25))),
+                                    hold).reason_codes  # 이벤트일 거부는 그대로
