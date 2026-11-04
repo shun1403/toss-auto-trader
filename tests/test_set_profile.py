@@ -75,10 +75,26 @@ def test_hold_profile_and_current_detection(cfg_dir):
     assert current_profile(cfg_dir) == "stable"
     apply_profile(cfg_dir, "hold")
     c = load_config(cfg_dir)
-    assert (c.strategy.version, c.strategy.entry.rule) == ("1.2.0h", "hold")
+    assert (c.strategy.version, c.strategy.entry.rule) == ("1.2.1h", "hold")
     assert c.risk.drawdown_limit_krw(100_000) == 40_000
     assert current_profile(cfg_dir) == "hold"
     apply_profile(cfg_dir, "default")  # 별칭
     assert current_profile(cfg_dir) == "stable"
     with pytest.raises(KeyError):
         apply_profile(cfg_dir, "yolo")
+
+
+def test_update_upgrades_old_hold_profile(cfg_dir):
+    from scripts.migrate_config import upgrade_profile
+    from toss_trader.profiles import current_profile
+
+    apply_profile(cfg_dir, "hold")
+    text = (cfg_dir / "strategy.toml").read_text(encoding="utf-8").replace('"1.2.1h"', '"1.2.0h"')
+    (cfg_dir / "strategy.toml").write_text(text.replace("news_veto = false", "news_veto = true"), encoding="utf-8")
+    assert current_profile(cfg_dir) is None  # 옛 보유형
+    assert upgrade_profile(cfg_dir) == ["전략 성향 보유형 v1.2.0h → v1.2.1h"]
+    c = load_config(cfg_dir)
+    assert c.strategy.version == "1.2.1h" and c.strategy.veto.news_veto is False
+    assert upgrade_profile(cfg_dir) == []  # 두 번째는 할 일 없음
+    apply_profile(cfg_dir, "aggressive")
+    assert load_config(cfg_dir).strategy.veto.news_veto is True

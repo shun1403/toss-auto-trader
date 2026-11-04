@@ -38,6 +38,7 @@ PROFILES: dict[str, Profile] = {
                 None: {"version": '"1.0.0"'},
                 "entry": {"rule": '"trend"', "market_filter": "true"},
                 "sizing": {"max_position_pct": '"100"'},
+                "veto": {"news_veto": "true"},
             },
             "risk.toml": {None: {"max_drawdown_pct": None, "daily_realized_loss_limit_pct": None}},
         },
@@ -51,25 +52,30 @@ PROFILES: dict[str, Profile] = {
                 None: {"version": '"1.1.0a"'},
                 "entry": {"rule": '"breakout"', "market_filter": "false"},
                 "sizing": {"max_position_pct": '"100"'},
+                "veto": {"news_veto": "true"},
             },
             "risk.toml": {None: {"max_drawdown_pct": '"25"', "daily_realized_loss_limit_pct": '"5"'}},
         },
     ),
     "hold": Profile(
-        "hold", "보유형", "1.2.0h",
-        "그냥 보유: 뉴스·이벤트 거부권만 피해서 예산만큼 사고 전략으로는 팔지 않음. 손실 중지 최고점 대비 40%(신규 주문 중지, 보유는 유지)",
+        "hold", "보유형", "1.2.1h",
+        "그냥 보유: 바로 예산만큼 사고 전략으로는 팔지 않음. 뉴스 위험은 참고만(백테스트와 같게), 이벤트일·종목 이상만 피함. "
+        "손실 중지 최고점 대비 40%(신규 주문 중지, 보유는 유지)",
         "+261%, 최대 낙폭 36.4%",
         {
             "strategy.toml": {
-                None: {"version": '"1.2.0h"'},
+                None: {"version": '"1.2.1h"'},
                 "entry": {"rule": '"hold"', "market_filter": "false"},
                 "sizing": {"max_position_pct": '"100"'},
+                "veto": {"news_veto": "false"},
             },
             "risk.toml": {None: {"max_drawdown_pct": '"40"', "daily_realized_loss_limit_pct": '"10"'}},
         },
     ),
 }
 ALIASES = {"default": "stable", "trend": "stable", "breakout": "aggressive", "c": "hold"}
+# 성향 정의가 바뀌어 버전이 오르면, 옛 버전을 쓰던 PC는 업데이트 때 새 정의로 다시 적용한다(migrate_config)
+UPGRADES = {"1.2.0h": "hold"}
 
 
 def resolve(name: str) -> Profile:
@@ -79,13 +85,17 @@ def resolve(name: str) -> Profile:
     return PROFILES[key]
 
 
-def current_profile(config_dir: Path) -> str | None:
-    """strategy.toml의 version으로 지금 성향을 찾는다. 직접 고친 설정이면 None."""
+def current_version(config_dir: Path) -> str:
     path = Path(config_dir) / "strategy.toml"
     try:
-        version = tomllib.loads(path.read_text(encoding="utf-8")).get("version", "1.0.0")
+        return str(tomllib.loads(path.read_text(encoding="utf-8")).get("version", "1.0.0"))
     except (OSError, tomllib.TOMLDecodeError):
-        version = "1.0.0"
+        return "1.0.0"
+
+
+def current_profile(config_dir: Path) -> str | None:
+    """strategy.toml의 version으로 지금 성향을 찾는다. 직접 고친 설정이면 None."""
+    version = current_version(config_dir)
     return next((p.key for p in PROFILES.values() if p.version == version), None)
 
 

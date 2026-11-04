@@ -331,6 +331,8 @@ def decide(inp: EvidenceInputs, cfg: StrategyConfig) -> Dossier:
     }
     if not cfg.entry.market_filter:  # 시장 흐름은 참고로만
         layers["L2"] = replace(layers["L2"], status="shadow")
+    if not cfg.veto.news_veto:  # 뉴스 위험은 참고로만
+        layers["V1"] = replace(layers["V1"], status="shadow")
     reasons: list[str] = []
     qty = limit = None
 
@@ -357,6 +359,8 @@ def decide(inp: EvidenceInputs, cfg: StrategyConfig) -> Dossier:
         veto_codes = {"V1": "V1_NEWS_HIGH", "V2": "V2_EVENT_DAY", "V3": "V3_STOCK_STATE"}
         for key, code in veto_codes.items():
             r = layers[key]
+            if r.status == "shadow":
+                continue
             if r.passed is None:
                 reasons.append(f"{key}_NO_DATA")
             elif not r.passed:

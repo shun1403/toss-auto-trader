@@ -202,6 +202,7 @@ class ForecastRule(_Strict):
 
 class VetoRules(_Strict):
     news_block_level: Literal["HIGH"] = "HIGH"
+    news_veto: bool = True  # false면 뉴스 위험은 참고로만 표시(보유형: 백테스트도 뉴스 없이 계산)
     events_file_max_age_days: int = 45
 
 

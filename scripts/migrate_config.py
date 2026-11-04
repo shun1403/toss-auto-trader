@@ -34,12 +34,28 @@ def migrate(config_dir: Path, *, dry_run: bool = False) -> list[str]:
     return changed
 
 
+def upgrade_profile(config_dir: Path, *, dry_run: bool = False) -> list[str]:
+    """옛 버전의 성향(예: 보유형 1.2.0h)을 쓰고 있으면 같은 성향의 새 정의로 다시 적용한다."""
+    from toss_trader.profiles import UPGRADES, current_version, resolve
+
+    old = current_version(config_dir)
+    if old not in UPGRADES:
+        return []
+    prof = resolve(UPGRADES[old])
+    if not dry_run:
+        from toss_trader.profiles import apply_profile
+
+        apply_profile(config_dir, prof.key)
+    return [f"전략 성향 {prof.label} v{old} → v{prof.version}"]
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--config-dir", default="config")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
     changed = migrate(Path(args.config_dir), dry_run=args.dry_run)
+    changed += upgrade_profile(Path(args.config_dir), dry_run=args.dry_run)
     for line in changed:
         print(f"  바꿈: {line}")
     if not changed:
