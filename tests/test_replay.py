@@ -460,3 +460,34 @@ async def test_decide_now_from_dashboard(tmp_path):
     w.ledger.set_state("decide_now_requested", w.clock().isoformat())
     await w.tick_at(16, 0, 5)
     assert w.alerts("DECIDE_NOW_SKIPPED") == 2
+
+
+def _with_examples(w):
+    import shutil
+
+    root = Path(__file__).resolve().parents[1] / "config"
+    for f in ("risk", "strategy", "app", "news"):
+        shutil.copy(root / f"{f}.example.toml", w.tmp / "config" / f"{f}.example.toml")
+
+
+async def test_profile_request_applies_and_restarts(tmp_path):
+    from toss_trader.config import load_config
+
+    w = World(tmp_path, start=(10, 0))
+    _with_examples(w)
+    await w.app.startup()
+    w.ledger.set_state("profile_requested", json.dumps({"profile": "hold", "at": w.clock().isoformat()}))
+    await w.tick_at(10, 0, 1)
+    assert w.app.restart_requested and w.alerts("PROFILE_CHANGED") == 1
+    c = load_config(tmp_path / "config")
+    assert c.strategy.entry.rule == "hold" and c.strategy.version == "1.2.0h"
+
+
+async def test_profile_request_refused_in_live_mode(tmp_path):
+    w = World(tmp_path, mode=Mode.APPROVE, live_trading=True, start=(10, 0))
+    _with_examples(w)
+    await w.app.startup()
+    w.ledger.set_state("profile_requested", json.dumps({"profile": "hold", "at": w.clock().isoformat()}))
+    await w.tick_at(10, 0, 1)
+    assert not w.app.restart_requested and w.alerts("PROFILE_SKIPPED") == 1
+    assert not (tmp_path / "config" / "strategy.toml").exists()

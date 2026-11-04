@@ -131,12 +131,21 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
         "count": len(sched.cycles()), "every_min": sched.decision_every_min if not sched.decision_times else None,
         "decide_now_open": now.weekday() < 5 and risk.trading_window_start <= t < sched.approval_deadline,
     }
+    from toss_trader.profiles import PROFILES, current_profile
+
+    profiles = {
+        "current": current_profile(config_dir),
+        "pending": bool(ledger.get_state("profile_requested")),
+        "items": [{"key": p.key, "label": p.label, "version": p.version, "summary": p.summary, "backtest": p.backtest}
+                  for p in PROFILES.values()],
+    }
     hb = ledger.get_state("heartbeat")
     hb_age = (now - datetime.fromisoformat(hb)).total_seconds() if hb else None
 
     return {
         "now": now.isoformat(),
         "schedule": schedule,
+        "profiles": profiles,
         "symbol": risk.whitelist[0],
         "mode": effective_mode(config, ledger).value,
         "config_mode": config.app.mode.value,

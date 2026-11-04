@@ -42,7 +42,7 @@ class DashboardActions:
 
     def run(self, action: str, body: dict[str, Any]) -> tuple[bool, str]:
         from toss_trader.approval import ApprovalError, ApprovalQueue
-        from toss_trader.control import CLI_MODES
+        from toss_trader.control import CLI_MODES, effective_mode
         from toss_trader.execution import Executor
         from toss_trader.kill_switch import KillSwitch
         from toss_trader.ledger import LedgerError
@@ -70,6 +70,18 @@ class DashboardActions:
                 ledger.set_state("mode", mode)
                 ledger.log_event("INFO", "MODE_CHANGED", f"dashboard {mode}")
                 return True, f"모드: {mode} (페이퍼↔실주문 전환은 트레이더 재시작 필요)"
+            if action == "profile":
+                from toss_trader.profiles import resolve
+
+                try:
+                    prof = resolve(str(body.get("name", "")))
+                except KeyError as e:
+                    return False, str(e)
+                if effective_mode(self.cfg, ledger).value not in ("paper", "observe"):
+                    return False, "실거래 모드에서는 바꿀 수 없습니다. 관리자 창에서 set_profile.py를 쓰세요."
+                ledger.set_state("profile_requested", json.dumps({"profile": prof.key, "at": self.now().isoformat()}))
+                ledger.log_event("INFO", "PROFILE_REQUESTED", prof.key)
+                return True, f"{prof.label}(v{prof.version})로 바꿉니다. 트레이더가 다시 시작해서 10초쯤 뒤 반영됩니다."
             if action == "decide_now":
                 ledger.set_state("decide_now_requested", self.now().isoformat())
                 ledger.log_event("INFO", "DECIDE_NOW_REQUESTED", "dashboard")

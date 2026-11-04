@@ -61,12 +61,24 @@ def test_set_keys_replaces_inserts_and_comments():
     assert out.rstrip().endswith("k = true  # tag")
 
 
-def test_invalid_result_is_rolled_back(cfg_dir, monkeypatch):
-    import scripts.set_profile as sp
-
+def test_invalid_result_is_rolled_back(cfg_dir):
     before = (cfg_dir / "risk.toml").read_text(encoding="utf-8")
     bad = {"risk.toml": {None: {"max_drawdown_pct": '"99"'}}}  # 50% 초과 → 설정 검증 실패
-    monkeypatch.setitem(sp.PROFILES, "bad", ("bad", bad))
     with pytest.raises(ValueError):
-        apply_profile(cfg_dir, "bad")
+        apply_profile(cfg_dir, "bad", changes=bad)
     assert (cfg_dir / "risk.toml").read_text(encoding="utf-8") == before
+
+
+def test_hold_profile_and_current_detection(cfg_dir):
+    from toss_trader.profiles import current_profile
+
+    assert current_profile(cfg_dir) == "stable"
+    apply_profile(cfg_dir, "hold")
+    c = load_config(cfg_dir)
+    assert (c.strategy.version, c.strategy.entry.rule) == ("1.2.0h", "hold")
+    assert c.risk.drawdown_limit_krw(100_000) == 40_000
+    assert current_profile(cfg_dir) == "hold"
+    apply_profile(cfg_dir, "default")  # 별칭
+    assert current_profile(cfg_dir) == "stable"
+    with pytest.raises(KeyError):
+        apply_profile(cfg_dir, "yolo")
