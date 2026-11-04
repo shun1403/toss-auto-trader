@@ -5,7 +5,8 @@ KOSPI 투자자별 매매대금을 페이징 수집해 data/*.csv로 저장한�
 
     --only 360750,133690   해당 종목만 받아 기존 폴더에 추가(지수·수급은 건너뜀)
     --minutes 496080       1분봉을 받을 수 있는 만큼 받아 data/496080_1m.csv로 저장(단타 백테스트용)
-    --minutes SPY,QQQ,NVDA,TSLA   미국 종목은 달러 소수점 그대로 data/<티커>_1m.csv로 저장(미장 단타 백테스트용)
+    --minutes SPY,QQQ,NVDA,TSLA   미국 종목은 달러 소수점·거래량 그대로 data/<티커>_1m.csv로 저장(미장 단타 백테스트용)
+    --minutes us-universe         거래 몰린 종목 백테스트용 미국 주식 약 30개를 한 번에
 """
 
 from __future__ import annotations
@@ -64,15 +65,16 @@ async def fetch_minute_bars(fetch_page) -> list[MinuteBar]:
     return sorted(out.values(), key=lambda b: b.at)
 
 
-async def fetch_us_minutes(fetch_page) -> list[tuple[datetime, Decimal, Decimal, Decimal, Decimal]]:
-    """미국 종목 1분봉: 달러 소수점을 그대로 둔다(원화 정수로 자르지 않음)."""
-    out: dict[datetime, tuple[datetime, Decimal, Decimal, Decimal, Decimal]] = {}
+async def fetch_us_minutes(fetch_page) -> list[tuple]:
+    """미국 종목 1분봉: 달러 소수점을 그대로 두고 거래량도 저장한다(원화 정수로 자르지 않음)."""
+    out: dict[datetime, tuple] = {}
     before = None
     for _ in range(MAX_MINUTE_PAGES):
         page = await fetch_page(before)
         for c in page.candles:
             if isinstance(c.time, datetime):
-                out[c.time] = (c.time, Decimal(c.open), Decimal(c.high), Decimal(c.low), Decimal(c.close))
+                out[c.time] = (c.time, Decimal(c.open), Decimal(c.high), Decimal(c.low), Decimal(c.close),
+                               Decimal(c.volume) if c.volume is not None else Decimal(0))
         if not page.next_before or not page.candles or page.next_before == before:
             break
         before = page.next_before
@@ -100,7 +102,12 @@ async def main() -> int:
     async with open_runtime(config, secrets) as rt:
         c = rt.client
         if args.minutes:
-            for sym in [s.strip() for s in args.minutes.split(",") if s.strip()]:
+            syms = [s.strip() for s in args.minutes.split(",") if s.strip()]
+            if syms == ["us-universe"]:  # 거래 몰린 종목 백테스트용 미국 주식 목록
+                from toss_trader.stocks_in_play import US_UNIVERSE
+
+                syms = list(US_UNIVERSE)
+            for sym in syms:
                 if not sym.isdigit():  # 미국 종목
                     try:
                         rows = await fetch_us_minutes(lambda b, s=sym: c.get_candles(s, "1m", before=b, adjusted=True))
