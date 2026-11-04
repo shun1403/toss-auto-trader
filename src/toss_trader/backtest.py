@@ -60,6 +60,7 @@ class BacktestData:
         default_factory=lambda: [0.01] + [round(0.05 * i, 2) for i in range(1, 20)] + [0.99]
     )
     symbol: str = "496080"
+    others: dict[str, list[Bar]] = field(default_factory=dict)  # 비교용 다른 종목(예: "us" = 미국 S&P500 ETF)
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,7 @@ class BacktestResult:
     drawdown_halt_days: int = 0
     daily_loss_halt_days: int = 0
     days_in_market: int = 0  # 종가 기준 보유 중이던 날 수
+    pending_tax: int = 0  # 끝까지 보유한 과세 종목을 마지막 날 팔았다면 낼 세금(세후 수익률 계산용)
 
     @property
     def final_equity(self) -> int:
@@ -109,6 +111,7 @@ class BacktestResult:
             "drawdown_halt_days": self.drawdown_halt_days,
             "daily_loss_halt_days": self.daily_loss_halt_days,
             "exposure_pct": round(self.days_in_market / len(self.equity_curve) * 100, 1) if self.equity_curve else 0.0,
+            "return_after_tax_pct": round((self.final_equity - self.pending_tax - self.initial) / self.initial * 100, 2),
         }
 
 
@@ -679,6 +682,34 @@ def load_bars_csv(path: Path) -> list[Bar]:
                 Decimal(r["close"]))
             for r in csv.DictReader(f)
         ]
+
+
+def build_us_proxy(spy: list[Bar], qqq: list[Bar] | None, ndx_krw: list[Bar] | None,
+                   kr_dates: list[date]) -> tuple[list[Bar], bool]:
+    """국내 상장 미국 S&P500 ETF의 상장 전 대리 지표: 한국 거래일 d마다 직전 미국 거래일의 SPY 시세 × 환율.
+
+    과거 환율은 원화로 거래된 미국나스닥100 ETF(133690) ÷ QQQ(직전 미국 거래일) 비율로 추정한다(상수배는
+    splice_proxy가 상장일 가격으로 맞춘다). 133690·QQQ가 없으면 환율 없이 SPY만 쓴다(두 번째 값 False).
+    """
+    s_dates = [b.date for b in spy]
+    q_dates = [b.date for b in qqq or []]
+    n_map = {b.date: b for b in ndx_krw or []}
+    use_fx = bool(qqq and ndx_krw)
+    out: list[Bar] = []
+    for d in kr_dates:
+        i = bisect.bisect_left(s_dates, d) - 1  # d보다 이른 마지막 미국 거래일
+        if i < 0:
+            continue
+        s = spy[i]
+        ratio = Decimal(1)
+        if use_fx:
+            n = n_map.get(d)
+            j = bisect.bisect_left(q_dates, d) - 1
+            if n is None or j < 0 or qqq[j].close == 0:  # type: ignore[index]
+                continue
+            ratio = n.close / qqq[j].close  # type: ignore[index]
+        out.append(Bar(d, s.open * ratio, s.high * ratio, s.low * ratio, s.close * ratio))
+    return out, use_fx
 
 
 def splice_proxy(proxy: list[Bar], etf: list[Bar]) -> tuple[list[Bar], Decimal]:

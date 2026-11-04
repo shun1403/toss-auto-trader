@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 from toss_trader.backtest import (
     BacktestData,
     auto_start,
+    build_us_proxy,
     load_bars_csv,
     splice_proxy,
     write_report,
@@ -34,6 +35,8 @@ from toss_trader.insights.forecast_input import build_forecast_input
 from toss_trader.insights.market_job import DailyBar, FlowDay
 
 KST = ZoneInfo("Asia/Seoul")
+US_ETF = "360750"  # TIGER 미국S&P500
+US_FX_CARRIER = "133690"  # TIGER 미국나스닥100 (2010년 상장, 원화 가격에 환율이 들어 있음)
 
 
 def _daily(bars):
@@ -63,11 +66,33 @@ def load_data(data_dir: Path, config_dir: Path) -> tuple[BacktestData, list[str]
                 if r and r[0] != "date":
                     forecasts[date.fromisoformat(r[0])] = [float(x) for x in r[1:]]
         notes.append(f"Timestral 롤링 예측: {len(forecasts)}개 시점")
+    spy_bars = load_bars_csv(data_dir / "SPY.csv")
     data = BacktestData(
         bars=bars, kospi=_daily(load_bars_csv(data_dir / "KOSPI.csv")), flows=flows,
-        spy=_daily(load_bars_csv(data_dir / "SPY.csv")), events=events, forecasts=forecasts,
+        spy=_daily(spy_bars), events=events, forecasts=forecasts,
     )
+    us, us_notes = load_us_etf(data_dir, spy_bars, [b.date for b in bars])
+    if us:
+        data.others["us"] = us
+    notes += us_notes
     return data, notes
+
+
+def load_us_etf(data_dir: Path, spy: list, kr_dates: list[date]) -> tuple[list, list[str]]:
+    """국내 상장 미국 S&P500 ETF(360750). 상장 전은 SPY × 환율(133690 ÷ QQQ로 추정)로 이어 붙인다."""
+    path = data_dir / f"{US_ETF}.csv"
+    if not path.exists():
+        return [], [f"미국 ETF({US_ETF}) 데이터 없음 → 해외 비교 생략 (backfill.py --only {US_ETF},{US_FX_CARRIER})"]
+    etf = load_bars_csv(path)
+    qqq = load_bars_csv(data_dir / "QQQ.csv") if (data_dir / "QQQ.csv").exists() else None
+    ndx = load_bars_csv(data_dir / f"{US_FX_CARRIER}.csv") if (data_dir / f"{US_FX_CARRIER}.csv").exists() else None
+    proxy, with_fx = build_us_proxy(spy, qqq, ndx, [d for d in kr_dates if d < etf[0].date])
+    if not proxy:
+        return etf, [f"미국 ETF {etf[0].date}부터(대리 지표 없음)"]
+    bars, factor = splice_proxy(proxy, etf)
+    fx = (f"환율은 {US_FX_CARRIER}(미국나스닥100, 원화) ÷ QQQ로 추정" if with_fx
+          else f"환율 데이터({US_FX_CARRIER}) 없음 → 환율 변화 미반영")
+    return bars, [f"미국 ETF: {etf[0].date} 이전은 SPY(직전 미국 거래일) 환산, {fx}. 대리 지표 시작 {proxy[0].date}"]
 
 
 def emit_forecast_inputs(data: BacktestData, out_dir: Path, step: int, warmup: int) -> int:
