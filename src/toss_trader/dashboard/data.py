@@ -167,6 +167,7 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
             for p in positions
         ],
         "equity_series": series,
+        "holdings": holdings(config, ledger, now, config_dir),
         "pending_approvals": pending,
         "open_orders": open_orders,
         "recent_orders": recent_orders,
@@ -178,6 +179,55 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
         "reconciliation": recon,
         "quarantine": [{"id": i, "amount": a} for i, a in ledger.unclassified_quarantine()],
     }
+
+
+EXIT_RULE_TEXT = {
+    "trend": "3% 손절 또는 20일 평균 아래로 내려가면 매도",
+    "breakout": "직전 10일 최저가 아래로 내려가면 매도",
+    "hold": "전략으로는 팔지 않음(손실 한도·긴급정지만)",
+}
+
+
+def _opened_at(ledger: Ledger, symbol: str) -> str | None:
+    """지금 보유분을 처음 산 체결 시각(보유가 0에서 늘어난 마지막 시점)."""
+    qty, opened = 0, None
+    for delta, at in ledger.conn.execute(
+            "SELECT qty_delta, filled_at FROM fills WHERE symbol=? ORDER BY id", (symbol,)):
+        if qty == 0 and delta > 0:
+            opened = at
+        qty += delta
+    return opened if qty > 0 else None
+
+
+def holdings(config: Config, ledger: Ledger, now: datetime, config_dir: Path) -> list[dict[str, Any]]:
+    from toss_trader.config import load_config
+    from toss_trader.symbols import SYMBOL_INFO
+
+    try:  # 대시보드가 켜진 뒤 전략 성향이 바뀌었을 수 있으니 설정 파일을 다시 읽는다
+        rule = load_config(config_dir).strategy.entry.rule
+    except Exception:
+        rule = config.strategy.entry.rule
+    quote = json.loads(ledger.get_state("last_quote") or "{}")
+    names = json.loads(ledger.get_state("symbol_name") or "{}")
+    out = []
+    for p in ledger.positions():
+        info = SYMBOL_INFO.get(p.symbol, {})
+        price = quote.get("price") if quote.get("symbol") == p.symbol else None
+        value = p.qty * price if price is not None else None
+        opened = _opened_at(ledger, p.symbol)
+        days = (now.date() - datetime.fromisoformat(opened).date()).days if opened else None
+        out.append({
+            "symbol": p.symbol, "name": names.get(p.symbol) or info.get("name") or p.symbol,
+            "qty": p.qty, "cost_basis": p.cost_basis_krw, "avg_price": round(p.cost_basis_krw / p.qty),
+            "price": price, "price_at": quote.get("at") if price is not None else None,
+            "value": value, "pnl": None if value is None else value - p.cost_basis_krw,
+            "pnl_pct": None if value is None else round((value - p.cost_basis_krw) / p.cost_basis_krw * 100, 2),
+            "opened_at": opened, "days": days,
+            "about": info.get("about", ""), "index": info.get("index", ""), "manager": info.get("manager", ""),
+            "tax": info.get("tax", ""), "exit_rule": EXIT_RULE_TEXT.get(rule, ""),
+            "top": config.news.constituent_keywords[:10] if p.symbol == config.risk.whitelist[0] else [],
+        })
+    return out
 
 
 def _intent_view(r: dict[str, Any]) -> dict[str, Any]:

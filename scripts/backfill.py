@@ -4,6 +4,7 @@
 KOSPI 투자자별 매매대금을 페이징 수집해 data/*.csv로 저장한다.
 
     --only 360750,133690   해당 종목만 받아 기존 폴더에 추가(지수·수급은 건너뜀)
+    --minutes 496080       1분봉을 받을 수 있는 만큼 받아 data/496080_1m.csv로 저장(단타 백테스트용)
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from typing import Any
 from toss_trader.backtest import Bar, save_bars_csv
 from toss_trader.config import load_config, load_secrets
 from toss_trader.insights.market_job import FLOW_PAGE, fetch_flows
+from toss_trader.intraday import KST, MinuteBar, save_minutes_csv
 from toss_trader.logsetup import configure_logging, get_logger
 from toss_trader.runtime import open_runtime
 
@@ -41,6 +43,25 @@ async def fetch_all_bars(fetch_page) -> list[Bar]:
     return sorted(out.values(), key=lambda b: b.date)
 
 
+MAX_MINUTE_PAGES = 3000  # 200개 × 3000 = 60만 봉(약 4년). 서버가 더 주지 않으면 그 전에 멈춘다
+
+
+async def fetch_minute_bars(fetch_page) -> list[MinuteBar]:
+    out: dict[datetime, MinuteBar] = {}
+    before = None
+    for _ in range(MAX_MINUTE_PAGES):
+        page = await fetch_page(before)
+        for c in page.candles:
+            if not isinstance(c.time, datetime):
+                continue
+            at = c.time.astimezone(KST)
+            out[at] = MinuteBar(at, int(c.open), int(c.high), int(c.low), int(c.close))
+        if not page.next_before or not page.candles or page.next_before == before:
+            break
+        before = page.next_before
+    return sorted(out.values(), key=lambda b: b.at)
+
+
 async def fetch_all_flows(client: Any, symbol: str = "KOSPI") -> list[tuple[date, int]]:
     flows = await fetch_flows(
         lambda u: client.get_market_investor_trading(symbol, interval="1d", count=FLOW_PAGE, until=u),
@@ -53,6 +74,7 @@ async def main() -> int:
     p.add_argument("--config-dir", default="config")
     p.add_argument("--out", default="data")
     p.add_argument("--only", default=None, help="쉼표로 구분한 종목만 받기(지수·수급 생략)")
+    p.add_argument("--minutes", default=None, help="1분봉을 받을 종목(쉼표 구분). 이것만 받고 끝낸다")
     args = p.parse_args()
     configure_logging(json_output=False)
     config = load_config(args.config_dir)
@@ -60,6 +82,16 @@ async def main() -> int:
     out = Path(args.out)
     async with open_runtime(config, secrets) as rt:
         c = rt.client
+        if args.minutes:
+            for sym in [s.strip() for s in args.minutes.split(",") if s.strip()]:
+                bars = await fetch_minute_bars(lambda b, s=sym: c.get_candles(s, "1m", before=b, adjusted=True))
+                if not bars:
+                    print(f"{sym} 1분봉: 데이터 없음")
+                    continue
+                save_minutes_csv(out / f"{sym}_1m.csv", bars)
+                days = len({b.at.date() for b in bars})
+                print(f"{sym} 1분봉: {len(bars):,}개, {days}거래일 ({bars[0].at:%Y-%m-%d} ~ {bars[-1].at:%Y-%m-%d})")
+            return 0
         only = [s.strip() for s in args.only.split(",") if s.strip()] if args.only else None
         for sym in only or STOCKS:
             try:

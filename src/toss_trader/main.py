@@ -201,6 +201,8 @@ class TraderApp:
         ask, bid = await self.gw.top_of_book(self.symbol)
         sec, warnings, name = await self.gw.security(self.symbol)
         self.name = name or self.symbol
+        if name:
+            self.ledger.set_state("symbol_name", json.dumps({self.symbol: name}, ensure_ascii=False))
         pos = self.ledger.position(self.symbol)
         budget = await self._buy_budget()
         equity, _ = self._update_equity(quote.price if not quote.stale else None, now.date())
@@ -419,6 +421,9 @@ class TraderApp:
     async def _auto_halts(self) -> None:
         today = self.now().date()
         quote = await self.gw.quote(self.symbol)
+        if quote.price is not None and quote.at is not None:  # 대시보드 보유 종목 카드용(API 없이 읽음)
+            self.ledger.set_state("last_quote", json.dumps(
+                {"symbol": self.symbol, "price": quote.price, "at": quote.at.isoformat(), "stale": quote.stale}))
         equity, peak = self._update_equity(quote.price if not quote.stale else None, today)
         errors, skew, forbidden = self.gw.health()
         unknown = self.executor.intents_in({IntentState.UNKNOWN})

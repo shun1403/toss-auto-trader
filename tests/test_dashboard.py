@@ -154,3 +154,31 @@ def test_profiles_in_snapshot_and_action(server, demo):
     assert json.loads(req(srv, "GET", "/api/snapshot")[1])["profiles"]["pending"] is True
     assert req(srv, "POST", "/api/action/mode", {"mode": "approve"}, h)[0] == 200
     assert req(srv, "POST", "/api/action/profile", {"name": "stable"}, h)[0] == 400
+
+
+def test_holdings_card_data(demo):
+    config, base = demo
+    ledger = Ledger.open(config.app.paths.db_path)
+    [h] = snapshot(config, ledger, NOW, base / "config")["holdings"]
+    assert (h["symbol"], h["name"], h["qty"], h["price"]) == ("496080", "TIGER 코리아밸류업", 3, 26_100)
+    assert h["value"] == 78_300 and h["pnl"] == 78_300 - h["cost_basis"]
+    assert h["pnl_pct"] == round(h["pnl"] / h["cost_basis"] * 100, 2)
+    assert h["opened_at"] and h["days"] >= 1
+    assert "코리아 밸류업 지수" in h["about"] and h["index"] == "코리아 밸류업 지수"
+    assert h["exit_rule"].startswith("3% 손절")  # 설정 파일이 없으면 기본(안정형)
+    assert "비과세" in h["tax"]
+
+
+def test_holdings_exit_rule_follows_current_profile(demo):
+    import shutil
+
+    config, base = demo
+    root = Path(__file__).resolve().parents[1] / "config"
+    for f in ("risk", "strategy", "app", "news"):
+        shutil.copy(root / f"{f}.example.toml", base / "config" / f"{f}.example.toml")
+    from toss_trader.profiles import apply_profile
+
+    apply_profile(base / "config", "hold")
+    ledger = Ledger.open(config.app.paths.db_path)
+    [h] = snapshot(config, ledger, NOW, base / "config")["holdings"]
+    assert h["exit_rule"].startswith("전략으로는 팔지 않음")

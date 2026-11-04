@@ -50,6 +50,7 @@ KST = ZoneInfo("Asia/Seoul")
 MAX_RETRIES = 3
 ORDER_CURSOR_PARAM = "cursor"  # GET /orders 다음 페이지 요청 파라미터 (응답의 nextCursor 값을 넘긴다)
 ORDER_PAGES_MAX = 50
+ORDER_PAGE_SIZE = 100  # CLOSED 페이지 크기 최대값
 BACKOFF_BASE_SEC = 0.5
 MAX_RETRY_AFTER_SEC = 30.0
 
@@ -481,7 +482,8 @@ class TossClient:
     # ------------------------------------------------------------ 주문 조회 (생성·취소는 Task 12)
 
     async def list_orders(self, status: str = "OPEN", **params: Any) -> list[Order]:
-        """주문 목록. 한 번에 20건씩 오므로 `nextCursor`가 없을 때까지 모두 읽는다.
+        """주문 목록. `nextCursor`가 없을 때까지 모두 읽는다(명세 1.2.28: CLOSED만 `cursor`·`limit`(최대 100) 적용,
+        OPEN은 전량 반환).
 
         서버가 커서 파라미터를 무시해 같은 페이지를 다시 주는 경우(파라미터 이름 불일치 등)를 감지해
         무한 반복하지 않고 경고를 남긴다.
@@ -490,7 +492,7 @@ class TossClient:
         cursor: str | None = None
         seen_cursors: set[str] = set()
         for _ in range(ORDER_PAGES_MAX):
-            query = {"status": status, **params}
+            query = {"status": status, **({"limit": ORDER_PAGE_SIZE} if status == "CLOSED" else {}), **params}
             if cursor:
                 query[ORDER_CURSOR_PARAM] = cursor
             data = await self.request("GET", "/api/v1/orders", params=query, account=True)
