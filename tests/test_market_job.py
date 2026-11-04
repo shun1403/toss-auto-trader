@@ -254,3 +254,25 @@ async def test_prepare_forecast_input_writes_file(tmp_path):
     assert path.name == "forecast-input-20261103.json"
     assert data["future_dates"][2] == "2026-11-05"
     assert data["known_covariates"]["event"][-3] == 1
+
+
+def test_snapshot_breakout_levels_use_prior_days_only():
+    from datetime import date as _d, datetime as _dt, timedelta as _td
+    from decimal import Decimal as D
+
+    from toss_trader.config import StrategyConfig
+    from toss_trader.insights.market_job import DailyBar, MarketInputs, compute_snapshot
+
+    today = _d(2026, 11, 4)
+    days = [today - _td(days=i) for i in range(30, 0, -1)]
+    etf = [DailyBar(d, D(100 + i), D(110 + i), D(90 + i)) for i, d in enumerate(days)]
+    etf.append(DailyBar(today, D(500), D(999), D(1)))  # 오늘(장중) 값은 쓰지 않는다
+    snap = compute_snapshot(MarketInputs(today=today, etf=etf, kospi=[], flows=[], spy=[], usdkrw_history=[],
+                                         usdkrw_now=None), StrategyConfig(), generated_at=_dt(2026, 11, 4, 9, 0))
+    assert snap.etf_high_entry == D(110 + 29)  # 직전 20일 최고가 = 어제 고가
+    assert snap.etf_low_exit == D(90 + 20)  # 직전 10일 최저가
+    assert snap.to_json()["etf_high_entry"] == "139"
+    no_hl = [DailyBar(b.date, b.close) for b in etf]
+    snap2 = compute_snapshot(MarketInputs(today=today, etf=no_hl, kospi=[], flows=[], spy=[], usdkrw_history=[],
+                                          usdkrw_now=None), StrategyConfig(), generated_at=_dt(2026, 11, 4, 9, 0))
+    assert snap2.etf_high_entry is None

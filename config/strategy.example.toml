@@ -1,6 +1,13 @@
 # 매수 근거 기준값 (계획서 6.3). 값을 바꾸거나 근거를 active로 바꾸면 새 전략 버전이다.
 version = "1.0.0"
 
+[entry]                 # 매수·매도 방식
+rule = "trend"          # trend = 추세 추종(현재가 > MA20 > MA60, 3% 손절·MA20 이탈 매도)
+                        # breakout = 돌파 매매(직전 20일 최고가 돌파 매수, 직전 10일 최저가 이탈 매도)
+breakout_high_days = 20
+breakout_exit_low_days = 10
+market_filter = true    # 시장 흐름(L2)을 매수 조건에 넣을지. false면 참고로만 표시
+
 [trend]                 # L1 추세 (필수): 현재가 > MA20 그리고 MA20 > MA60
 ma_short = 20
 ma_long = 60

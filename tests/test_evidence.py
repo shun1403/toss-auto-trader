@@ -317,3 +317,55 @@ def test_sizing_range_validated(bad):
 
     with pytest.raises(ValueError):
         Sizing(max_position_pct=Decimal(bad))
+
+
+# ---------------------------------------------------------------- 돌파 매매 (v1.1.0 후보)
+
+BREAKOUT = StrategyConfig.model_validate({"entry": {"rule": "breakout"}})
+
+
+def _bo_market(high="26000", low="25300", **over):
+    m = market_data(**over)
+    m.update(etf_high_entry=high, etf_low_exit=low)
+    return ok(m, "market")
+
+
+def test_breakout_buys_above_prior_20_day_high():
+    d = decide(inputs(market=_bo_market(high="26100")), BREAKOUT)  # 현재가 26,105 > 26,100
+    assert d.decision is Decision.BUY and d.layers["L1"].label == "L1 돌파"
+    assert "직전 20일 최고가 26,100" in d.layers["L1"].value
+
+
+def test_breakout_hold_shows_distance_to_buy_line():
+    d = decide(inputs(market=_bo_market(high="27900")), BREAKOUT)
+    assert d.decision is Decision.HOLD and "L1_FAIL" in d.reason_codes
+    assert "1,796원(+6.9%) 더 오르면 통과" in d.layers["L1"].value
+
+
+def test_trend_hold_shows_distance_to_ma20():
+    m = market_data()
+    m["etf_ma20"] = "27536"
+    d = decide(inputs(market=ok(m, "market")), CFG)
+    assert "MA20보다 1,432원(+5.5%) 더 오르면" in d.layers["L1"].value
+
+
+def test_market_filter_off_makes_l2_reference_only():
+    no_filter = StrategyConfig.model_validate({"entry": {"rule": "breakout", "market_filter": False}})
+    bad = _bo_market(high="26100", kospi_regime={"passed": False}, flow={"passed": False})
+    assert "L2_FAIL" in decide(inputs(market=bad), BREAKOUT).reason_codes
+    d = decide(inputs(market=bad), no_filter)
+    assert d.decision is Decision.BUY and d.layers["L2"].status == "shadow"
+
+
+def test_breakout_exit_on_prior_10_day_low_not_3pct_stop():
+    held_in = dict(position_qty=3, avg_cost=Decimal("27000"))  # 이미 −3% 넘게 손실이어도
+    d = decide(inputs(market=_bo_market(low="25300"), **held_in), BREAKOUT)
+    assert d.decision is Decision.HOLD and d.reason_codes == ["ALREADY_HELD"]  # 10일 최저가 위면 보유
+    d = decide(inputs(market=_bo_market(low="26200"), **held_in), BREAKOUT)
+    assert d.decision is Decision.SELL and d.reason_codes == ["EXIT_BREAKDOWN"]
+
+
+@pytest.mark.parametrize("bad", [{"breakout_high_days": 3}, {"breakout_exit_low_days": 200}])
+def test_entry_rule_validation(bad):
+    with pytest.raises(ValueError):
+        StrategyConfig.model_validate({"entry": {"rule": "breakout", **bad}})

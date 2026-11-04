@@ -327,3 +327,25 @@ def test_pct_drawdown_limit_counts_relative_to_peak():
     pct = run_backtest(data, CFG, loose, start=days[260], end=days[-1], commission_rate=RATE)
     assert pct.drawdown_halt_days <= fixed.drawdown_halt_days
     assert pct.drawdown_halt_days == 0
+
+
+# ---------------------------------------------------------------- 돌파 매매: 실제 판단 코드 = 비교 백테스트 규칙
+
+
+def test_live_breakout_rule_matches_compare_backtest_trade_for_trade():
+    """실제 트레이더가 쓰는 decide() 경로의 돌파 매매가 비교 백테스트(strategy_compare)와 거래 하나하나까지 같다."""
+    from toss_trader.strategy_compare import RULES, run_rule
+
+    cfg = StrategyConfig.model_validate({"entry": {"rule": "breakout", "market_filter": False}})
+    closes = wave(800, amp=0.2)
+    data = make_data(closes)
+    for i, b in enumerate(data.bars):  # 고가·저가에 변화를 줘서 종가와 다르게
+        data.bars[i] = Bar(b.date, b.open, b.close + 30 + (i % 7) * 10, b.close - 30 - (i % 5) * 10, b.close)
+    days = [b.date for b in data.bars]
+    live = run_backtest(data, cfg, RISK, start=days[260], end=days[-1], commission_rate=RATE, use_events=False)
+    ref = run_rule(data, next(r for r in RULES if r.key == "breakout"), RISK, start=days[260], end=days[-1],
+                   commission_rate=RATE)
+    assert live.round_trips, "돌파 거래가 있어야 한다"
+    strip = [(t.entry_date, t.exit_date, t.qty, t.entry_price, t.exit_price, t.pnl) for t in live.round_trips]
+    assert strip == [(t.entry_date, t.exit_date, t.qty, t.entry_price, t.exit_price, t.pnl) for t in ref.round_trips]
+    assert live.final_equity == ref.final_equity

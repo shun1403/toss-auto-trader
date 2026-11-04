@@ -576,7 +576,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     V2_EVENT_DAY: "이벤트일 매수 금지", V2_NO_DATA: "이벤트 일정 노후", V3_STOCK_STATE: "종목 유의사항", V3_NO_DATA: "종목 상태 확인 실패",
     PRICE_STALE: "시세 지연", QTY_ZERO: "예산 부족(0주)", BUDGET_UNKNOWN: "예산 확인 불가", ORDERBOOK_MISSING: "호가 없음",
     ALREADY_HELD: "보유 중 · 청산 조건 없음", STOP_LOSS: "손절선 도달", EXIT_TREND: "추세 이탈(MA20 아래)",
-    EXIT_FORECAST: "예측 하락 신호", FORCE_SIGNAL: "점검용 강제 신호",
+    EXIT_FORECAST: "예측 하락 신호", FORCE_SIGNAL: "점검용 강제 신호", EXIT_BREAKDOWN: "직전 10일 최저가 이탈",
   };
   function layerIcon(l) {
     if (l.status === "shadow") return icon("muted", "·");
@@ -597,7 +597,8 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     const held = d.reason_codes.length === 1 && d.reason_codes[0] === "ALREADY_HELD";
     const meta = d.decision === "BUY" ? "모든 필수 근거를 통과해 매수합니다"
       : d.decision === "SELL" ? "청산 조건에 해당해 매도합니다"
-      : held ? "보유 중이며 청산 조건에 해당하지 않아 유지합니다" : "근거가 부족하거나 거부권이 있어 사지 않았습니다";
+      : held ? "보유 중이며 청산 조건에 해당하지 않아 유지합니다"
+      : "사지 않은 이유: " + d.reason_codes.map((c) => REASON_KO[c] || c).join(", ") + " — 아래 ✕ 표시 줄에 조건까지 남은 거리가 나옵니다";
     box.append(el("div", { class: "decision" }, el("span", { class: "badge " + d.decision, text: DEC[d.decision] || d.decision }),
       el("span", { class: "meta", text: meta })));
     const ul = el("ul", { class: "layers" });
