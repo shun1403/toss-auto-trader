@@ -208,6 +208,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
 .hold-grid .v { font-weight: 600; margin-top: 2px; }
 .hold-about { color: var(--ink-2); line-height: 1.6; }
 .hold-about b { color: var(--ink); font-weight: 600; }
+.hold-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 .hold + .hold { border-top: 1px solid rgba(127,127,127,.2); margin-top: 16px; padding-top: 16px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 </style>
@@ -270,6 +271,10 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
   <section class="card span-12" aria-labelledby="h-hold">
     <h2 id="h-hold">보유 종목 <span class="sub" id="hold-sub"></span></h2>
     <div id="holdings"></div>
+    <div class="hold-actions" id="hold-actions">
+      <button class="btn danger" id="sell-now" type="button">지금 전량 매도</button>
+      <button class="btn" id="resume-buys" type="button">매수 다시 시작</button>
+    </div>
   </section>
 
   <section class="card span-7" aria-labelledby="h-dossier">
@@ -443,6 +448,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
       return ["serious", "매수 중지 상태라 새로 사지 않습니다", s.halt_reason + (auto ? " — 일시적 문제라 원인이 10분 넘게 사라지면 자동으로 풀립니다." : " — 원인을 확인한 뒤 위 배너에서 재개하세요.") + hint];
     }
     if (s.halt_state === "HALT_BUY_TODAY") return ["warning", "오늘은 매수 중지입니다", s.halt_reason + " — 내일 자동으로 풀립니다."];
+    if (s.buy_paused) return ["warning", "매수 일시정지 중입니다", "지금 매도 때 매수를 멈춰 두었습니다. 보유 종목 카드의 '매수 다시 시작'으로 풉니다."];
     if (s.mode === "observe") return ["warning", "관찰 모드: 판단만 하고 주문은 하지 않습니다", "아래 '운영 모드'에서 페이퍼로 바꾸면 가상 돈으로 사고팝니다."];
     if (s.pending_approvals.length) return ["info", "승인을 기다리는 주문이 있습니다", "위 파란 배너에서 승인하거나 거절하세요."];
     if (s.open_orders.length) return ["info", "주문이 체결되기를 기다리는 중입니다", "다음 판단 때까지 체결되지 않으면 취소하고 새 가격으로 다시 판단합니다."];
@@ -510,6 +516,8 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
   function renderHoldings(s) {
     const box = $("holdings"); box.replaceChildren();
     const list = s.holdings || [];
+    $("sell-now").hidden = !list.length || s.mode === "observe";
+    $("resume-buys").hidden = !s.buy_paused;
     $("hold-sub").textContent = list.length ? "원장 기준 · 수수료 제외" : "";
     if (!list.length) { box.append(el("div", { class: "empty", text: "보유 종목이 없습니다. 사면 여기에 종목 정보와 손익이 나옵니다." })); return; }
     for (const h of list) {
@@ -532,6 +540,14 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
           h.exit_rule ? el("div", {}, el("b", { text: "매도 규칙 " }), h.exit_rule) : null)));
     }
   }
+
+  $("sell-now").addEventListener("click", () => {
+    if (!confirm("보유 종목을 지금 전량 매도할까요?\n\n최우선 매수호가에 지정가로 냅니다. 위험 게이트(장중·호가 확인)는 그대로 거칩니다." +
+      (state && state.mode === "approve" ? "\n승인 모드라 승인 요청으로 올라갑니다." : ""))) return;
+    const pause = confirm("팔고 나서 매수를 멈출까요?\n\n확인 = 다시 사지 않음(보유형이 바로 다시 사는 것을 막음)\n취소 = 전략대로 다시 살 수 있음");
+    act("sell_now", { pause });
+  });
+  $("resume-buys").addEventListener("click", () => act("resume_buys"));
 
   function renderEvents(s) {
     const e = s.events;

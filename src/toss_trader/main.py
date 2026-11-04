@@ -35,6 +35,7 @@ from toss_trader.kill_switch import HealthInputs, KillSwitch, evaluate_auto_halt
 from toss_trader.ledger import Ledger
 from toss_trader.logsetup import get_logger
 from toss_trader.market_data import Quote
+from toss_trader.money import round_to_tick
 from toss_trader.notifier import Notifier
 from toss_trader.reconciliation import AccountPort, Reconciler
 from toss_trader.risk import DossierRef, HaltState, OrderRequest, RiskContext, SecurityState, SystemHealth, evaluate
@@ -139,6 +140,7 @@ class TraderApp:
         self.ledger.set_state("heartbeat", now.isoformat())
         await self._handle_cancel_request()
         await self._handle_decide_now()
+        await self._handle_sell_now()
         await self._handle_profile_request()
         await self.approvals.process_granted()
         for j in self.jobs:
@@ -257,6 +259,9 @@ class TraderApp:
 
     async def handle_signal(self, sig: Signal, dossier: DossierRef | None) -> IntentState | None:
         mode = self.mode()
+        if sig.action == "BUY" and self.ledger.get_state("buy_paused") == "1":
+            self.ledger.log_event("INFO", "BUY_PAUSED", f"{sig.symbol} {sig.qty}@{sig.limit_price} 매수 일시정지 중이라 건너뜀")
+            return None
         if mode is Mode.OBSERVE:
             self.ledger.log_event("INFO", "OBSERVE_SIGNAL", f"{sig.action} {sig.qty}@{sig.limit_price}")
             return None
@@ -371,6 +376,44 @@ class TraderApp:
         self.ledger.set_state("cancel_all_requested", None)
         n = await self.executor.cancel_open(side=None)
         self.notifier.warn("STOP_CANCEL_ALL", f"긴급정지 요청 처리: 미체결 {n}건 취소")
+
+    async def _handle_sell_now(self) -> None:
+        """대시보드 '지금 전량 매도'. 장중이고 미체결이 없을 때 보유 전량을 최우선 매수호가에 판다(위험 게이트는 그대로).
+
+        `pause` 요청이면 이후 매수를 멈춘다(보유형이 바로 다시 사지 않게). 대시보드 '매수 다시 시작'으로 푼다.
+        """
+        raw = self.ledger.get_state("sell_now_requested")
+        if not raw:
+            return
+        self.ledger.set_state("sell_now_requested", None)
+        req = json.loads(raw)
+        now = self.now()
+        if (now - datetime.fromisoformat(req["at"])).total_seconds() > DECIDE_NOW_MAX_AGE_SEC:
+            return
+        if req.get("pause"):
+            self.ledger.set_state("buy_paused", "1")
+            self.notifier.info("BUY_PAUSED", "매수를 일시정지했습니다. 대시보드에서 '매수 다시 시작'으로 풉니다")
+        t = now.timetz().replace(tzinfo=None)
+        qty = self.ledger.position(self.symbol).qty
+        skip = None
+        if self.mode() is Mode.OBSERVE:
+            skip = "관찰 모드에서는 주문하지 않습니다"
+        elif not self.cfg.risk.trading_window_start <= t <= self.cfg.risk.trading_window_end:
+            skip = (f"지금 매도는 장중 {self.cfg.risk.trading_window_start:%H:%M}~"
+                    f"{self.cfg.risk.trading_window_end:%H:%M}에만 됩니다")
+        elif qty <= 0:
+            skip = "팔 보유 종목이 없습니다"
+        elif self.executor.intents_in(set(OPEN_STATES) | {IntentState.AWAITING_USER, IntentState.USER_APPROVED}):
+            skip = "미체결·승인 대기 주문이 있어 매도하지 않았습니다. 정리된 뒤 다시 누르세요"
+        bid = None if skip else (await self.gw.top_of_book(self.symbol))[1]
+        if skip is None and bid is None:
+            skip = "호가가 없어 매도하지 않았습니다"
+        if skip:
+            self.notifier.warn("SELL_NOW_SKIPPED", skip)
+            return
+        px = round_to_tick(bid, is_etf=True, direction="down")  # type: ignore[arg-type]
+        self.notifier.info("SELL_NOW", f"지금 전량 매도: {self.symbol} {qty}주 @ {px:,}원")
+        await self.handle_signal(Signal(self.symbol, "SELL", qty, px, None, "MANUAL_SELL"), None)
 
     async def _handle_decide_now(self) -> None:
         """대시보드 '지금 판단하기'. 거래 시간 안이고 미체결·승인 대기 주문이 없을 때만 바로 판단한다."""
