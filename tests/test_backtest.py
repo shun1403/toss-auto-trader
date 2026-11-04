@@ -349,3 +349,22 @@ def test_live_breakout_rule_matches_compare_backtest_trade_for_trade():
     strip = [(t.entry_date, t.exit_date, t.qty, t.entry_price, t.exit_price, t.pnl) for t in live.round_trips]
     assert strip == [(t.entry_date, t.exit_date, t.qty, t.entry_price, t.exit_price, t.pnl) for t in ref.round_trips]
     assert live.final_equity == ref.final_equity
+
+
+def test_backtest_script_loads_us_etf_with_proxy(tmp_path):
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts.backtest import load_us_etf
+
+    days = trading_days(300)
+    d = tmp_path / "data"
+    spy = make_bars([400 + i for i in range(300)], days)
+    assert load_us_etf(d, spy, days)[0] == []  # 파일 없으면 생략
+    save_bars_csv(d / "360750.csv", make_bars([20_000 + i * 50 for i in range(100)], days[200:]))
+    save_bars_csv(d / "QQQ.csv", make_bars([300] * 300, days))
+    save_bars_csv(d / "133690.csv", make_bars([60_000] * 300, days))
+    bars, notes = load_us_etf(d, spy, days)
+    assert bars[-1].close == Decimal(20_000 + 99 * 50) and bars[0].date == days[1]  # 첫날은 직전 미국 거래일 없음
+    assert len(bars) == 299 and "133690" in notes[0]

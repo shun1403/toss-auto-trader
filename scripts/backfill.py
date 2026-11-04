@@ -1,6 +1,9 @@
 """백테스트용 과거 데이터 수집 (Task 10-1). 운영 PC(관리자)에서 실행: `.venv\\Scripts\\python.exe scripts\\backfill.py`
 
-토스 API에서 일봉(ETF·KODEX 200·KOSPI·SPY·QQQ)과 KOSPI 투자자별 매매대금을 페이징 수집해 data/*.csv로 저장한다.
+토스 API에서 일봉(ETF·KODEX 200·KOSPI·SPY·QQQ, 해외 비교용 TIGER 미국S&P500·TIGER 미국나스닥100)과
+KOSPI 투자자별 매매대금을 페이징 수집해 data/*.csv로 저장한다.
+
+    --only 360750,133690   해당 종목만 받아 기존 폴더에 추가(지수·수급은 건너뜀)
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ from toss_trader.logsetup import configure_logging, get_logger
 from toss_trader.runtime import open_runtime
 
 log = get_logger("backfill")
-STOCKS = ["496080", "495050", "069500", "SPY", "QQQ"]
+STOCKS = ["496080", "495050", "069500", "SPY", "QQQ", "360750", "133690"]
 MAX_PAGES = 60  # 200개 × 60 = 약 12,000 거래일 상한
 
 
@@ -49,6 +52,7 @@ async def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--config-dir", default="config")
     p.add_argument("--out", default="data")
+    p.add_argument("--only", default=None, help="쉼표로 구분한 종목만 받기(지수·수급 생략)")
     args = p.parse_args()
     configure_logging(json_output=False)
     config = load_config(args.config_dir)
@@ -56,10 +60,20 @@ async def main() -> int:
     out = Path(args.out)
     async with open_runtime(config, secrets) as rt:
         c = rt.client
-        for sym in STOCKS:
-            bars = await fetch_all_bars(lambda b, s=sym: c.get_candles(s, "1d", before=b, adjusted=True))
+        only = [s.strip() for s in args.only.split(",") if s.strip()] if args.only else None
+        for sym in only or STOCKS:
+            try:
+                bars = await fetch_all_bars(lambda b, s=sym: c.get_candles(s, "1d", before=b, adjusted=True))
+            except Exception as e:  # 한 종목 실패로 나머지를 버리지 않는다
+                print(f"{sym}: 실패 ({type(e).__name__}: {e})")
+                continue
+            if not bars:
+                print(f"{sym}: 데이터 없음")
+                continue
             save_bars_csv(out / f"{sym}.csv", bars)
-            print(f"{sym}: {len(bars)}일 ({bars[0].date if bars else '-'} ~ {bars[-1].date if bars else '-'})")
+            print(f"{sym}: {len(bars)}일 ({bars[0].date} ~ {bars[-1].date})")
+        if only:
+            return 0
         kospi = await fetch_all_bars(lambda b: c.get_market_indicator_candles("KOSPI", "1d", before=b))
         save_bars_csv(out / "KOSPI.csv", kospi)
         print(f"KOSPI: {len(kospi)}일")
