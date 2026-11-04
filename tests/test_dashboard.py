@@ -140,3 +140,17 @@ def test_decide_now_action_sets_request(server):
     assert status == 200, body
     ledger = Ledger.open(config.app.paths.db_path)
     assert ledger.get_state("decide_now_requested") == NOW.isoformat()
+
+
+def test_profiles_in_snapshot_and_action(server, demo):
+    srv, token, config = server
+    snap = json.loads(req(srv, "GET", "/api/snapshot")[1])
+    assert [p["key"] for p in snap["profiles"]["items"]] == ["stable", "aggressive", "hold"]
+    assert snap["profiles"]["current"] == "stable" and not snap["profiles"]["pending"]
+    h = {"X-CSRF-Token": token}
+    assert req(srv, "POST", "/api/action/profile", {"name": "yolo"}, h)[0] == 400
+    status, body = req(srv, "POST", "/api/action/profile", {"name": "hold"}, h)
+    assert status == 200, body
+    assert json.loads(req(srv, "GET", "/api/snapshot")[1])["profiles"]["pending"] is True
+    assert req(srv, "POST", "/api/action/mode", {"mode": "approve"}, h)[0] == 200
+    assert req(srv, "POST", "/api/action/profile", {"name": "stable"}, h)[0] == 400

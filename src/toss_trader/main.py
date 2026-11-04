@@ -115,6 +115,7 @@ class TraderApp:
         ]
         self._done: set[tuple[date, str]] = set()
         self._last_minute: datetime | None = None
+        self.restart_requested = False  # 전략 성향을 바꾼 뒤 설정을 다시 읽으려고 스스로 재시작(NSSM이 다시 띄움)
 
     # ------------------------------------------------------------ 시작·주기
 
@@ -138,6 +139,7 @@ class TraderApp:
         self.ledger.set_state("heartbeat", now.isoformat())
         await self._handle_cancel_request()
         await self._handle_decide_now()
+        await self._handle_profile_request()
         await self.approvals.process_granted()
         for j in self.jobs:
             key = (now.date(), j.name)
@@ -388,6 +390,32 @@ class TraderApp:
         await self.reconcile(f"manual{t:%H%M}")
         await self.run_decision()
 
+    async def _handle_profile_request(self) -> None:
+        """대시보드 '전략 성향'. 페이퍼·관찰 모드이고 미체결·승인 대기 주문이 없을 때만 설정을 바꾸고 재시작한다."""
+        from toss_trader.profiles import apply_profile
+
+        raw = self.ledger.get_state("profile_requested")
+        if not raw:
+            return
+        self.ledger.set_state("profile_requested", None)
+        req = json.loads(raw)
+        if (self.now() - datetime.fromisoformat(req["at"])).total_seconds() > DECIDE_NOW_MAX_AGE_SEC:
+            return
+        if self.mode() not in (Mode.PAPER, Mode.OBSERVE):
+            self.notifier.warn("PROFILE_SKIPPED", "실거래 모드에서는 관리자 창의 set_profile.py로만 바꿀 수 있습니다")
+            return
+        if self.executor.intents_in(set(OPEN_STATES) | {IntentState.AWAITING_USER, IntentState.USER_APPROVED}):
+            self.notifier.warn("PROFILE_SKIPPED", "미체결·승인 대기 주문이 있어 성향을 바꾸지 않았습니다. 정리된 뒤 다시 누르세요")
+            return
+        try:
+            lines = apply_profile(self.config_dir, req["profile"])
+        except Exception as e:
+            self.notifier.error("PROFILE_FAILED", f"{type(e).__name__}: {e} — 관리자 창에서 set_profile.py를 실행하세요")
+            return
+        self.ledger.log_event("INFO", "PROFILE_CHANGED", " / ".join(lines))
+        self.notifier.info("PROFILE_CHANGED", f"{lines[0]} — 트레이더를 다시 시작합니다")
+        self.restart_requested = True
+
     async def _auto_halts(self) -> None:
         today = self.now().date()
         quote = await self.gw.quote(self.symbol)
@@ -599,9 +627,10 @@ async def run_service(config: Config, config_dir: Path, mode_arg: str | None) ->
         tasks = [asyncio.create_task(ws.run()), asyncio.create_task(trade_tap()),
                  asyncio.create_task(dispatch_forever(main_q, cache, on_order))]
         try:
-            while True:
+            while not app.restart_requested:
                 await app.tick()
                 await asyncio.sleep(1)
+            print("전략 성향을 바꿔 다시 시작한다(NSSM이 다시 띄움).", file=sys.stderr)
         finally:
             await ws.stop()
             for t in tasks:

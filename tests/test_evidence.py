@@ -369,3 +369,27 @@ def test_breakout_exit_on_prior_10_day_low_not_3pct_stop():
 def test_entry_rule_validation(bad):
     with pytest.raises(ValueError):
         StrategyConfig.model_validate({"entry": {"rule": "breakout", **bad}})
+
+
+# ---------------------------------------------------------------- 보유형 (hold)
+
+HOLD = StrategyConfig.model_validate({"entry": {"rule": "hold", "market_filter": False}})
+
+
+def test_hold_buys_regardless_of_trend_and_market():
+    m = market_data(kospi_regime={"passed": False}, flow={"passed": False})
+    m["etf_ma20"], m["etf_ma60"] = "30000", "32000"  # 깊은 하락 추세
+    d = decide(inputs(market=ok(m, "market")), HOLD)
+    assert d.decision is Decision.BUY and d.layers["L1"].label == "L1 보유" and d.qty == 3
+
+
+def test_hold_still_respects_vetoes():
+    d = decide(inputs(news=ok(news_data("HIGH"), "news")), HOLD)
+    assert d.decision is Decision.HOLD and d.reason_codes == ["V1_NEWS_HIGH"]
+
+
+def test_hold_never_sells_by_strategy():
+    m = market_data()
+    m["etf_ma20"] = "30000"  # 20일선 아래, −10% 손실이어도
+    d = decide(inputs(market=ok(m, "market"), position_qty=3, avg_cost=Decimal("29000")), HOLD)
+    assert d.decision is Decision.HOLD and d.reason_codes == ["ALREADY_HELD"]

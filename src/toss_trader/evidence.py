@@ -2,12 +2,12 @@
 
 원칙
 - 추세(L1)는 필수다. 실패하면 다른 근거와 무관하게 HOLD. 방식은 `entry.rule`로 고른다:
-  trend = 현재가 > MA20 > MA60, breakout = 현재가 > 직전 N일 최고가(돌파 매매).
+  trend = 현재가 > MA20 > MA60, breakout = 현재가 > 직전 N일 최고가(돌파 매매), hold = 조건 없이 통과(그냥 보유).
 - 뉴스(V1)·이벤트(V2)·종목 상태(V3)는 거부권만 가진다. 청산을 일으키지도 않는다.
 - shadow 근거는 계산·기록만 하고 판단에 쓰지 않는다.
 - 데이터가 없거나 오래되면 그 근거는 "실패"다. 필수 근거가 실패하면 HOLD.
 - 청산(보유 중)은 단순한 가격 규칙으로만 한다. trend: MA20 이탈, −3% 손절, 검증 후 Timestral.
-  breakout: 직전 M일 최저가 이탈.
+  breakout: 직전 M일 최저가 이탈. hold: 전략으로는 팔지 않는다(손실 한도·긴급정지는 그대로).
 - `entry.market_filter = false`면 L2(시장 흐름)는 참고로만 표시한다.
 
 이 모듈은 주문 API에 접근하지 않는다. 판단 결과(`Dossier`)만 만든다.
@@ -167,6 +167,11 @@ def judge_breakout(inp: EvidenceInputs, market: dict[str, Any] | None, cfg: Stra
 def judge_trend(inp: EvidenceInputs, market: dict[str, Any] | None, cfg: StrategyConfig | None = None) -> LayerResult:
     if cfg is not None and cfg.entry.rule == "breakout":
         return judge_breakout(inp, market, cfg)
+    if cfg is not None and cfg.entry.rule == "hold":
+        ok = not inp.quote.stale and inp.quote.price is not None
+        return LayerResult("L1", "L1 보유", "active", True if ok else None,
+                           value="그냥 보유 전략: 가격 조건 없이 사서 계속 보유" if ok else "",
+                           detail="" if ok else "현재가 없음")
     price = inp.quote.price if not inp.quote.stale else None
     ma20 = _dec(market.get("etf_ma20")) if market else None
     ma60 = _dec(market.get("etf_ma60")) if market else None
@@ -395,7 +400,7 @@ def _decide_exit(
         low = _dec(market.get("etf_low_exit")) if market else None
         if price is not None and low is not None and Decimal(price) < low:
             reasons.append("EXIT_BREAKDOWN")
-    elif price is not None and inp.avg_cost is not None:
+    elif cfg.entry.rule == "trend" and price is not None and inp.avg_cost is not None:
         if Decimal(price) <= inp.avg_cost * (1 - rules.stop_loss_pct / 100):
             reasons.append("STOP_LOSS")
     ma20 = _dec(market.get("etf_ma20")) if market else None
@@ -404,7 +409,8 @@ def _decide_exit(
         reasons.append("EXIT_TREND")
     n = rules.forecast_exit_consecutive_days
     if (
-        rules.forecast_exit_status == "active"
+        cfg.entry.rule != "hold"
+        and rules.forecast_exit_status == "active"
         and len(inp.recent_forecast_q90) >= n
         and all(q < 0 for q in inp.recent_forecast_q90[-n:])
     ):

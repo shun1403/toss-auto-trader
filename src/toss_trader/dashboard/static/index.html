@@ -291,6 +291,12 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     <div class="note" id="mode-note"></div>
   </section>
 
+  <section class="card span-6" aria-labelledby="h-profile">
+    <h2 id="h-profile">전략 성향</h2>
+    <div class="seg" role="group" aria-label="전략 성향" id="profile-seg"></div>
+    <div class="note" id="profile-note"></div>
+  </section>
+
   <section class="card span-6" aria-labelledby="h-q">
     <h2 id="h-q">격리된 입금</h2>
     <div class="rows" id="quarantine"></div>
@@ -362,7 +368,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     state = s;
     $("symbol").textContent = `${s.symbol} · 최초 배정금 ${won(s.money.initial)}원`;
     renderChips(s); renderBanners(s); renderNow(s); renderMoney(s); drawChart(s); renderDossier(s);
-    renderInsights(s); renderOrders(s); renderAlerts(s); renderMode(s); renderQuarantine(s); renderEvents(s);
+    renderInsights(s); renderOrders(s); renderAlerts(s); renderMode(s); renderProfiles(s); renderQuarantine(s); renderEvents(s);
     $("footer").textContent = `마지막 갱신 ${new Date().toLocaleTimeString("ko-KR")} · 5초마다 자동 갱신 · 이 화면은 이 PC에서만 열립니다`;
   }
 
@@ -412,7 +418,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
   // ---------- 지금 상태 (왜 안 사는지 한 줄로) ----------
   function nowView(s) {
     const d = s.dossier;
-    const reasons = d ? d.reason_codes.filter((c) => c !== "ALREADY_HELD").map((c) => REASON_KO[c] || c) : [];
+    const reasons = d ? d.reason_codes.filter((c) => c !== "ALREADY_HELD").map((c) => reasonKo(c, d)) : [];
     if (s.heartbeat.age_sec == null || s.heartbeat.age_sec > 180)
       return ["critical", "트레이더가 멈춰 있습니다", "서비스가 꺼져 있거나 오류로 멈췄습니다. 관리자 PowerShell에서 Restart-Service toss-trader 를 실행하세요."];
     if (s.kill_active) return ["critical", "긴급정지 상태라 주문하지 않습니다", "원인을 확인한 뒤 위 빨간 배너에서 재개하세요."];
@@ -571,13 +577,21 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
 
   // ---------- 근거 카드 ----------
   const REASON_KO = {
-    L1_FAIL: "추세 조건 미충족", L1_NO_DATA: "추세 데이터 없음", L2_FAIL: "시장 흐름 미충족", L2_NO_DATA: "시장 지표 없음·오래됨",
+    L1_FAIL: "추세 조건 미충족", L1_NO_DATA: "가격·기준선 데이터 없음", L2_FAIL: "시장 흐름 미충족", L2_NO_DATA: "시장 지표 없음·오래됨",
     L3_FAIL: "예측 기준 미충족", L3_NO_DATA: "예측 없음·오래됨", V1_NEWS_HIGH: "뉴스 위험 높음", V1_NO_DATA: "뉴스 분석 없음",
     V2_EVENT_DAY: "이벤트일 매수 금지", V2_NO_DATA: "이벤트 일정 노후", V3_STOCK_STATE: "종목 유의사항", V3_NO_DATA: "종목 상태 확인 실패",
     PRICE_STALE: "시세 지연", QTY_ZERO: "예산 부족(0주)", BUDGET_UNKNOWN: "예산 확인 불가", ORDERBOOK_MISSING: "호가 없음",
     ALREADY_HELD: "보유 중 · 청산 조건 없음", STOP_LOSS: "손절선 도달", EXIT_TREND: "추세 이탈(MA20 아래)",
     EXIT_FORECAST: "예측 하락 신호", FORCE_SIGNAL: "점검용 강제 신호", EXIT_BREAKDOWN: "직전 10일 최저가 이탈",
   };
+  // L1 이름은 전략 성향에 따라 다르다(추세·돌파·보유)
+  function reasonKo(code, d) {
+    if (code === "L1_FAIL" && d) {
+      const l1 = d.layers.find((l) => l.key === "L1");
+      if (l1 && /돌파/.test(l1.label)) return "돌파 조건 미충족";
+    }
+    return REASON_KO[code] || code;
+  }
   function layerIcon(l) {
     if (l.status === "shadow") return icon("muted", "·");
     if (l.passed === true) return icon("good", "✓");
@@ -598,7 +612,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     const meta = d.decision === "BUY" ? "모든 필수 근거를 통과해 매수합니다"
       : d.decision === "SELL" ? "청산 조건에 해당해 매도합니다"
       : held ? "보유 중이며 청산 조건에 해당하지 않아 유지합니다"
-      : "사지 않은 이유: " + d.reason_codes.map((c) => REASON_KO[c] || c).join(", ") + " — 아래 ✕ 표시 줄에 조건까지 남은 거리가 나옵니다";
+      : "사지 않은 이유: " + d.reason_codes.map((c) => reasonKo(c, d)).join(", ") + " — 아래 ✕ 표시 줄에 조건까지 남은 거리가 나옵니다";
     box.append(el("div", { class: "decision" }, el("span", { class: "badge " + d.decision, text: DEC[d.decision] || d.decision }),
       el("span", { class: "meta", text: meta })));
     const ul = el("ul", { class: "layers" });
@@ -615,7 +629,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     box.append(ul);
     if (d.reason_codes.length) {
       const r = el("div", { class: "reasons" });
-      for (const c of d.reason_codes) r.append(el("span", { class: "reason", title: c, text: REASON_KO[c] || c }));
+      for (const c of d.reason_codes) r.append(el("span", { class: "reason", title: c, text: reasonKo(c, d) }));
       box.append(r);
     }
   }
@@ -674,6 +688,22 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     const live = s.live.live_trading && s.live.armed;
     $("mode-note").textContent = s.mode === "auto" ? "자동 모드는 설정 파일로만 켜고 끕니다."
       : `관찰: 근거 카드만 · 페이퍼: 가상 체결 · 승인: 실주문(매번 승인). 현재 실주문 ${live ? "가능" : "꺼짐 (live_trading·LIVE_ARMED 필요)"}. 페이퍼↔승인 전환 후에는 트레이더를 재시작하세요.`;
+  }
+
+  function renderProfiles(s) {
+    const p = s.profiles, seg = $("profile-seg"); seg.replaceChildren();
+    const editable = s.mode === "paper" || s.mode === "observe";
+    for (const it of p.items) {
+      const b = el("button", { type: "button", text: `${it.label} v${it.version}`, title: it.summary });
+      b.setAttribute("aria-pressed", String(it.key === p.current));
+      b.disabled = !editable || p.pending || it.key === p.current;
+      b.onclick = () => confirm(`${it.label}(v${it.version})로 바꿀까요?\n\n${it.summary}\n\n백테스트(2015~2026): ${it.backtest}\n\n트레이더가 다시 시작해서 10초쯤 뒤 반영됩니다.`) && act("profile", { name: it.key });
+      seg.append(b);
+    }
+    const cur = p.items.find((it) => it.key === p.current);
+    $("profile-note").textContent = (p.pending ? "바꾸는 중 — 트레이더 재시작 대기. "
+      : cur ? `지금: ${cur.summary} · 백테스트 ${cur.backtest}. ` : "지금: 직접 고친 설정(성향 목록과 다름). ")
+      + (editable ? "" : "실거래 모드에서는 관리자 창의 set_profile.py로만 바꿉니다.");
   }
 
   function renderQuarantine(s) {

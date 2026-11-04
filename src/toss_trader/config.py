@@ -134,9 +134,10 @@ class TrendRule(_Strict):
 
 
 class EntryRule(_Strict):
-    """매수·매도 방식. trend = 추세 추종(v1.0.0), breakout = 돌파 매매(직전 N일 최고가 돌파 매수, 직전 M일 최저가 이탈 매도)."""
+    """매수·매도 방식. trend = 추세 추종(v1.0.0), breakout = 돌파 매매(직전 N일 최고가 돌파 매수, 직전 M일 최저가 이탈 매도),
+    hold = 그냥 보유(거부권만 피해서 사고, 전략으로는 팔지 않음)."""
 
-    rule: Literal["trend", "breakout"] = "trend"
+    rule: Literal["trend", "breakout", "hold"] = "trend"
     breakout_high_days: int = 20
     breakout_exit_low_days: int = 10
     market_filter: bool = True  # L2 시장 흐름을 매수 조건에 넣을지(끄면 참고로만 표시)

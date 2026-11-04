@@ -368,3 +368,15 @@ def test_backtest_script_loads_us_etf_with_proxy(tmp_path):
     bars, notes = load_us_etf(d, spy, days)
     assert bars[-1].close == Decimal(20_000 + 99 * 50) and bars[0].date == days[1]  # 첫날은 직전 미국 거래일 없음
     assert len(bars) == 299 and "133690" in notes[0]
+
+
+def test_live_hold_rule_matches_buy_and_hold_backtest():
+    from toss_trader.strategy_compare import RULES, run_rule
+
+    cfg = StrategyConfig.model_validate({"entry": {"rule": "hold", "market_filter": False}})
+    data = make_data(wave(700, amp=0.2))
+    days = [b.date for b in data.bars]
+    live = run_backtest(data, cfg, RISK, start=days[260], end=days[-1], commission_rate=RATE, use_events=False)
+    ref = run_rule(data, next(r for r in RULES if r.key == "buy_hold"), RISK, start=days[260], end=days[-1],
+                   commission_rate=RATE)
+    assert live.round_trips == [] and live.final_equity == ref.final_equity
