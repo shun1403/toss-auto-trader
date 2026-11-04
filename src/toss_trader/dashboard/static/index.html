@@ -200,6 +200,15 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
 .now-title { font-size: 17px; font-weight: 600; }
 .now-desc { color: var(--ink-2); margin-top: 4px; overflow-wrap: anywhere; }
 .now-next { color: var(--ink-2); font-size: 13px; margin-top: 6px; }
+.hold-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.hold-head .nm { font-size: 18px; font-weight: 700; }
+.hold-head .code { color: var(--ink-2); }
+.hold-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px 16px; margin-bottom: 14px; }
+.hold-grid .k { color: var(--ink-2); font-size: 12px; }
+.hold-grid .v { font-weight: 600; margin-top: 2px; }
+.hold-about { color: var(--ink-2); line-height: 1.6; }
+.hold-about b { color: var(--ink); font-weight: 600; }
+.hold + .hold { border-top: 1px solid rgba(127,127,127,.2); margin-top: 16px; padding-top: 16px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 </style>
 </head>
@@ -257,6 +266,11 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     <div class="foot" id="pos-foot"></div></section>
   <section class="card span-3 tile"><div class="label">다음 이벤트</div><div class="value" id="event-main" style="font-size:18px">-</div>
     <div class="foot" id="event-foot"></div></section>
+
+  <section class="card span-12" aria-labelledby="h-hold">
+    <h2 id="h-hold">보유 종목 <span class="sub" id="hold-sub"></span></h2>
+    <div id="holdings"></div>
+  </section>
 
   <section class="card span-7" aria-labelledby="h-dossier">
     <h2 id="h-dossier">오늘의 근거 카드 <span class="sub" id="dossier-sub"></span></h2>
@@ -367,7 +381,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
   function render(s) {
     state = s;
     $("symbol").textContent = `${s.symbol} · 최초 배정금 ${won(s.money.initial)}원`;
-    renderChips(s); renderBanners(s); renderNow(s); renderMoney(s); drawChart(s); renderDossier(s);
+    renderChips(s); renderBanners(s); renderNow(s); renderMoney(s); renderHoldings(s); drawChart(s); renderDossier(s);
     renderInsights(s); renderOrders(s); renderAlerts(s); renderMode(s); renderProfiles(s); renderQuarantine(s); renderEvents(s);
     $("footer").textContent = `마지막 갱신 ${new Date().toLocaleTimeString("ko-KR")} · 5초마다 자동 갱신 · 이 화면은 이 PC에서만 열립니다`;
   }
@@ -488,8 +502,35 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     if (s.positions.length) {
       const p = s.positions[0];
       $("pos-main").textContent = `${p.symbol} ${p.qty}주`;
-      $("pos-foot").textContent = `평균 매입가 ${won(p.avg_price)}원 · 손절선 ${won(p.avg_price * 0.97)}원`;
+      const h = (s.holdings || [])[0];
+      $("pos-foot").textContent = `평균 매입가 ${won(p.avg_price)}원` + (h && h.exit_rule ? ` · ${h.exit_rule}` : "");
     } else { $("pos-main").textContent = "없음"; $("pos-foot").textContent = `현금 예비금 ${won(m.cash_reserve)}원은 항상 남겨 둡니다`; }
+  }
+
+  function renderHoldings(s) {
+    const box = $("holdings"); box.replaceChildren();
+    const list = s.holdings || [];
+    $("hold-sub").textContent = list.length ? "원장 기준 · 수수료 제외" : "";
+    if (!list.length) { box.append(el("div", { class: "empty", text: "보유 종목이 없습니다. 사면 여기에 종목 정보와 손익이 나옵니다." })); return; }
+    for (const h of list) {
+      const stat = (k, v, cls = "") => el("div", {}, el("div", { class: "k", text: k }), el("div", { class: "v num " + cls, text: v }));
+      const pnl = h.pnl == null ? "-" : `${signed(h.pnl)}원 (${h.pnl_pct >= 0 ? "+" : "−"}${Math.abs(h.pnl_pct).toFixed(2)}%)`;
+      box.append(el("div", { class: "hold" },
+        el("div", { class: "hold-head" }, el("span", { class: "nm", text: h.name }), el("span", { class: "code", text: h.symbol })),
+        el("div", { class: "hold-grid" },
+          stat("수량", `${h.qty}주`),
+          stat("평균 매입가", `${won(h.avg_price)}원`),
+          stat(`현재가${h.price_at ? " (" + hhmm(h.price_at) + ")" : ""}`, h.price == null ? "-" : `${won(h.price)}원`),
+          stat("평가금액", h.value == null ? "-" : `${won(h.value)}원`),
+          stat("평가손익", pnl, h.pnl == null ? "" : "delta " + dirClass(h.pnl)),
+          stat("매수일", h.opened_at ? `${h.opened_at.slice(5, 10).replace("-", "/")} · ${h.days}일 보유` : "-")),
+        el("div", { class: "hold-about" },
+          h.about ? el("div", { text: h.about }) : null,
+          h.index ? el("div", {}, el("b", { text: "추종 지수 " }), h.index + (h.manager ? ` · 운용 ${h.manager}` : "")) : null,
+          h.top.length ? el("div", {}, el("b", { text: "주요 구성 종목 " }), h.top.join(", ")) : null,
+          h.tax ? el("div", {}, el("b", { text: "세금 " }), h.tax) : null,
+          h.exit_rule ? el("div", {}, el("b", { text: "매도 규칙 " }), h.exit_rule) : null)));
+    }
   }
 
   function renderEvents(s) {

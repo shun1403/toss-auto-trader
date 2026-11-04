@@ -118,6 +118,9 @@ def seed(base: Path, now: datetime, *, pending_approval: bool = True) -> Config:
         ledger.conn.execute("INSERT INTO reconciliation_runs(trigger, ok, diffs_json, created_at) VALUES (?,?,?,?)",
                             (trig, 1, "{}", (now - timedelta(minutes=mins)).isoformat()))
     ledger.set_state("heartbeat", (now - timedelta(seconds=3)).isoformat())
+    ledger.set_state("last_quote", json.dumps({"symbol": "496080", "price": 26_100,
+                                                "at": (now - timedelta(seconds=20)).isoformat(), "stale": False}))
+    ledger.set_state("symbol_name", json.dumps({"496080": "TIGER 코리아밸류업"}, ensure_ascii=False))
     ledger.close()
     return config
 

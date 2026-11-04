@@ -491,3 +491,11 @@ async def test_profile_request_refused_in_live_mode(tmp_path):
     await w.tick_at(10, 0, 1)
     assert not w.app.restart_requested and w.alerts("PROFILE_SKIPPED") == 1
     assert not (tmp_path / "config" / "strategy.toml").exists()
+
+
+async def test_trader_records_last_quote_for_dashboard(tmp_path):
+    w = World(tmp_path, start=(10, 0))
+    await w.app.startup()
+    await w.tick_at(10, 0, 1)
+    q = json.loads(w.ledger.get_state("last_quote"))
+    assert q["symbol"] == "496080" and q["price"] == 26_105 and not q["stale"]
