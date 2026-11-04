@@ -5,6 +5,7 @@ KOSPI 투자자별 매매대금을 페이징 수집해 data/*.csv로 저장한�
 
     --only 360750,133690   해당 종목만 받아 기존 폴더에 추가(지수·수급은 건너뜀)
     --minutes 496080       1분봉을 받을 수 있는 만큼 받아 data/496080_1m.csv로 저장(단타 백테스트용)
+    --minutes SPY,QQQ,NVDA,TSLA   미국 종목은 달러 소수점 그대로 data/<티커>_1m.csv로 저장(미장 단타 백테스트용)
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from toss_trader.backtest import Bar, save_bars_csv
 from toss_trader.config import load_config, load_secrets
 from toss_trader.insights.market_job import FLOW_PAGE, fetch_flows
 from toss_trader.intraday import KST, MinuteBar, save_minutes_csv
+from toss_trader.us_intraday import save_us_minutes
 from toss_trader.logsetup import configure_logging, get_logger
 from toss_trader.runtime import open_runtime
 
@@ -62,6 +64,21 @@ async def fetch_minute_bars(fetch_page) -> list[MinuteBar]:
     return sorted(out.values(), key=lambda b: b.at)
 
 
+async def fetch_us_minutes(fetch_page) -> list[tuple[datetime, Decimal, Decimal, Decimal, Decimal]]:
+    """미국 종목 1분봉: 달러 소수점을 그대로 둔다(원화 정수로 자르지 않음)."""
+    out: dict[datetime, tuple[datetime, Decimal, Decimal, Decimal, Decimal]] = {}
+    before = None
+    for _ in range(MAX_MINUTE_PAGES):
+        page = await fetch_page(before)
+        for c in page.candles:
+            if isinstance(c.time, datetime):
+                out[c.time] = (c.time, Decimal(c.open), Decimal(c.high), Decimal(c.low), Decimal(c.close))
+        if not page.next_before or not page.candles or page.next_before == before:
+            break
+        before = page.next_before
+    return [out[k] for k in sorted(out)]
+
+
 async def fetch_all_flows(client: Any, symbol: str = "KOSPI") -> list[tuple[date, int]]:
     flows = await fetch_flows(
         lambda u: client.get_market_investor_trading(symbol, interval="1d", count=FLOW_PAGE, until=u),
@@ -84,6 +101,18 @@ async def main() -> int:
         c = rt.client
         if args.minutes:
             for sym in [s.strip() for s in args.minutes.split(",") if s.strip()]:
+                if not sym.isdigit():  # 미국 종목
+                    try:
+                        rows = await fetch_us_minutes(lambda b, s=sym: c.get_candles(s, "1m", before=b, adjusted=True))
+                    except Exception as e:
+                        print(f"{sym} 1분봉: 실패 ({type(e).__name__}: {e})")
+                        continue
+                    if not rows:
+                        print(f"{sym} 1분봉: 데이터 없음")
+                        continue
+                    save_us_minutes(out / f"{sym}_1m.csv", rows)
+                    print(f"{sym} 1분봉: {len(rows):,}개 ({rows[0][0]:%Y-%m-%d} ~ {rows[-1][0]:%Y-%m-%d})")
+                    continue
                 bars = await fetch_minute_bars(lambda b, s=sym: c.get_candles(s, "1m", before=b, adjusted=True))
                 if not bars:
                     print(f"{sym} 1분봉: 데이터 없음")
