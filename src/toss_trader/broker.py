@@ -308,6 +308,7 @@ class TossClient:
             headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
             if account:
                 headers["X-Tossinvest-Account"] = str(self.account_seq)
+            sent_at = self._wall()
             try:
                 resp = await self._http.request(method, path, params=_clean(params), json=json, headers=headers)
             except (httpx.TimeoutException, httpx.TransportError) as e:
@@ -321,7 +322,7 @@ class TossClient:
                 await self._sleep(self._backoff(attempt))
                 continue
 
-            self._record_meta(resp)
+            self._record_meta(resp, sent_at)
             status = resp.status_code
             if 200 <= status < 300:
                 return _unwrap(resp.json()) if resp.content else None
@@ -353,7 +354,7 @@ class TossClient:
     def _backoff(self, attempt: int) -> float:
         return BACKOFF_BASE_SEC * (2 ** (attempt - 1)) + self._jitter()
 
-    def _record_meta(self, resp: httpx.Response) -> None:
+    def _record_meta(self, resp: httpx.Response, sent_at: float | None = None) -> None:
         self.last_request_id = resp.headers.get("X-Request-Id") or self.last_request_id
         date_header = resp.headers.get("Date")
         if date_header:
@@ -361,7 +362,11 @@ class TossClient:
                 server = parsedate_to_datetime(date_header).timestamp()
             except (TypeError, ValueError):
                 return
-            self.clock_skew_sec = server - self._wall()
+            # Date 헤더는 초 단위로 잘려 있어 평균 0.5초 이르다. 서버가 응답을 만든 시각은 요청~응답 사이이므로
+            # 그 중간 시각과 비교한다(네트워크 왕복 시간만큼 생기던 오차 제거).
+            received = self._wall()
+            local = (sent_at + received) / 2 if sent_at is not None else received
+            self.clock_skew_sec = server + 0.5 - local
 
     async def _forbidden(self, reason: str) -> None:
         log.error("api_forbidden_halt", reason=reason)

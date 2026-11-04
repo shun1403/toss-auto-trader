@@ -7,7 +7,8 @@
   2. NSSM으로 트레이더 서비스 등록(부팅 시 자동 시작, 비정상 종료 시 재시작)
   3. 작업 스케줄러 등록: news_job(08:30, 장중 09:00부터 30분마다), market_job(장중 09:00부터 30분마다), forecast_job(14:40),
      healthcheck·ip_watch(5분), backup·daily_report(16:00), notify_agent·dashboard(로그온 시), (선택) telegram_bot
-  4. 전원·업데이트 설정 점검 출력
+  4. 시간 동기화 설정(NTP 1시간마다, 바로 한 번 동기화)
+  5. 전원·업데이트 설정 점검 출력
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -NssmPath C:\toss-trader\tools\nssm\nssm.exe
@@ -25,6 +26,7 @@ param(
     [switch]$SkipTasks,
     [switch]$WithTelegram,   # Task 19: secrets.env에 TELEGRAM_BOT_TOKEN·TELEGRAM_CHAT_ID를 채운 뒤
     [switch]$SkipPowerTips,
+    [switch]$SkipTimeSync,
     [switch]$ResetServicePassword   # 암호를 묻지 않고 새 임의 암호로 바꿔 서비스·예약 작업을 다시 등록(update.bat이 사용)
 )
 
@@ -199,15 +201,31 @@ if (-not $SkipTasks) {
     }
 }
 
-# ------------------------------------------------------------------ 5. 전원·업데이트 점검
+# ------------------------------------------------------------------ 5. 시간 동기화
+# PC 시계가 토스 서버와 몇 초 넘게 다르면 매수 중지가 걸린다(risk.toml max_clock_skew_sec).
+# Windows 기본 동기화는 며칠에 한 번이라 그사이 몇 초씩 틀어진다 → 1시간마다 동기화하도록 바꾸고 지금 한 번 맞춘다.
+if (-not $SkipTimeSync) {
+    Write-Step "5. 시간 동기화 (1시간마다 · time.windows.com, kr.pool.ntp.org)"
+    $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    Set-Service w32time -StartupType Automatic
+    Start-Service w32time -ErrorAction SilentlyContinue
+    w32tm /config /manualpeerlist:"time.windows.com,0x9 kr.pool.ntp.org,0x9" /syncfromflags:manual /update | Out-Null
+    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient" `
+        -Name SpecialPollInterval -Value 3600 -Type DWord
+    Restart-Service w32time -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    w32tm /resync /force | Out-Null
+    if ($LASTEXITCODE -eq 0) { Write-Host "  지금 시계를 맞췄습니다" } else { Write-Host "  ! 동기화 실패 — 설정 > 시간 및 언어 > 날짜 및 시간 > '지금 동기화'를 눌러 주세요" -ForegroundColor Yellow }
+    $ErrorActionPreference = $prev
+}
+
+# ------------------------------------------------------------------ 6. 전원·업데이트 점검
 if (-not $SkipPowerTips) {
-    Write-Step "5. PC 설정 점검 (계획서 11.3)"
+    Write-Step "6. PC 설정 점검 (계획서 11.3)"
     Write-Host "절전·최대 절전 끄기 (관리자):"
     Write-Host "  powercfg /change standby-timeout-ac 0"
     Write-Host "  powercfg /change hibernate-timeout-ac 0"
     Write-Host "  powercfg /h off"
-    Write-Host "시간 동기화(서버 Date와 2초 넘게 차이 나면 매수 중지):"
-    Write-Host "  w32tm /config /manualpeerlist:`"time.windows.com kr.pool.ntp.org`" /syncfromflags:manual /update"
     Write-Host "추가 확인: Windows 업데이트 사용 시간 08:00~21:00, BIOS 'Restore on AC Power Loss = Power On', 유선 네트워크"
 }
 Write-Host "`n서비스·예약 작업 등록 완료" -ForegroundColor Green

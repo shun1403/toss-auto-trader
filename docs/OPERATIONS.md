@@ -135,5 +135,5 @@
 - 절전·최대 절전 끄기: `powercfg /change standby-timeout-ac 0`, `powercfg /change hibernate-timeout-ac 0`, `powercfg /h off`
 - Windows 업데이트 사용 시간 08:00~21:00, 장중 재부팅 금지
 - BIOS "Restore on AC Power Loss = Power On", 가능하면 소형 UPS
-- 시간 동기화: `w32tm` 동기화 서버 `time.windows.com`, `kr.pool.ntp.org` (서버 Date와 2초 넘게 차이 나면 매수 중지)
+- 시간 동기화: `install_windows.ps1`(setup·update가 부름)이 `time.windows.com`, `kr.pool.ntp.org`로 1시간마다 동기화하도록 설정하고 바로 한 번 맞춘다. 서버 시계와 `max_clock_skew_sec`(기본 5초) 넘게 차이 나면 매수 중지(시계가 맞으면 10분 뒤 자동 해제)
 - 유선 네트워크 권장(무선이면 어댑터 절전 해제)

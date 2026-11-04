@@ -55,6 +55,9 @@ class RiskConfig(_Strict):
     limit_price_max_deviation_pct: Decimal = Decimal("1.0")
     insight_max_age_min: int = 30
     max_order_attempts_per_minute: int = 3
+    # 서버 시계와 이 PC 시계의 허용 오차(초). 넘으면 매수 중지. 서버 Date 헤더가 초 단위라 측정에 ±1초 오차가 있고,
+    # 15분 간격 판단에는 몇 초 차이가 영향이 없어 5초로 둔다. PC 시간 동기화는 install_windows.ps1이 설정한다.
+    max_clock_skew_sec: Decimal = Decimal("5")
     # 비율 한도(선택). 설정하면 위의 금액 한도 대신 '최고점 평가자산 × 비율'을 쓴다.
     # 금액 한도는 계좌가 커질수록 비율로 점점 빡빡해지므로, 전략 v1.1.0부터 비율 한도를 검토한다.
     max_drawdown_pct: Decimal | None = None
@@ -102,6 +105,7 @@ class RiskConfig(_Strict):
             "max_orders_per_day",
             "price_max_age_sec",
             "insight_max_age_min",
+            "max_clock_skew_sec",
         )
         for name in positive:
             if getattr(self, name) <= 0:

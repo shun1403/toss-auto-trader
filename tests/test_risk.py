@@ -105,7 +105,7 @@ REJECT_CASES = [
     ("api_errors", buy_req(), dict(system=SystemHealth(consecutive_api_errors=3)), Reject.API_ERRORS),
     ("forbidden", buy_req(), dict(system=SystemHealth(forbidden=True)), Reject.API_FORBIDDEN),
     ("ip_changed", buy_req(), dict(system=SystemHealth(ip_changed=True)), Reject.IP_CHANGED),
-    ("clock_skew", buy_req(), dict(system=SystemHealth(clock_skew_sec=-2.5)), Reject.CLOCK_SKEW),
+    ("clock_skew", buy_req(), dict(system=SystemHealth(clock_skew_sec=-5.5)), Reject.CLOCK_SKEW),
     ("clock_unknown", buy_req(), dict(system=SystemHealth(clock_skew_sec=None)), Reject.CLOCK_SKEW),
     # ③ 거래 시간창·장 운영일
     ("before_window", buy_req(), dict(now=NOW.replace(hour=9, minute=9, second=59)), Reject.OUTSIDE_WINDOW),
@@ -351,3 +351,9 @@ def test_pct_limit_range_validated(bad):
         RiskConfig(max_drawdown_pct=Decimal(bad))
     with pytest.raises(ValueError):
         RiskConfig(daily_realized_loss_limit_pct=Decimal(bad))
+
+
+def test_small_clock_skew_is_tolerated():
+    assert evaluate(buy_req(), ctx(system=SystemHealth(clock_skew_sec=2.4)), RISK).approved  # PC 시계 2초대 차이
+    strict = RiskConfig(max_clock_skew_sec=Decimal("2"))
+    assert Reject.CLOCK_SKEW in evaluate(buy_req(), ctx(system=SystemHealth(clock_skew_sec=2.4)), strict).rejects

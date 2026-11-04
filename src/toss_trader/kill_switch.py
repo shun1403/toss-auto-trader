@@ -25,7 +25,6 @@ log = get_logger(__name__)
 
 _RANK = {HaltState.NONE: 0, HaltState.HALT_BUY_TODAY: 1, HaltState.HALT_BUY: 2, HaltState.HALT_ALL: 3}
 UNKNOWN_MAX_AGE_SEC = 300
-MAX_CLOCK_SKEW_SEC = 2.0
 AUTO_CLEAR_CODES = ("API_ERRORS", "PRICE_DELAYED", "CLOCK_SKEW", "RECONCILIATION_FAILED")
 AUTO_CLEAR_AFTER = timedelta(minutes=10)
 
@@ -131,7 +130,7 @@ def evaluate_auto_halts(h: HealthInputs, risk: RiskConfig) -> list[tuple[HaltSta
         out.append((HaltState.HALT_BUY, f"API_ERRORS 연속 {h.consecutive_api_errors}회"))
     if h.price_delayed:
         out.append((HaltState.HALT_BUY, "PRICE_DELAYED"))
-    if h.clock_skew_sec is not None and abs(h.clock_skew_sec) > MAX_CLOCK_SKEW_SEC:
+    if h.clock_skew_sec is not None and abs(h.clock_skew_sec) > float(risk.max_clock_skew_sec):
         out.append((HaltState.HALT_BUY, f"CLOCK_SKEW {h.clock_skew_sec:+.1f}s"))
     if not h.reconciliation_ok:
         out.append((HaltState.HALT_BUY, "RECONCILIATION_FAILED"))

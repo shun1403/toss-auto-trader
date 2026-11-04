@@ -84,6 +84,7 @@ class BacktestResult:
     open_position_costs: int = 0
     drawdown_halt_days: int = 0
     daily_loss_halt_days: int = 0
+    days_in_market: int = 0  # 종가 기준 보유 중이던 날 수
 
     @property
     def final_equity(self) -> int:
@@ -107,6 +108,7 @@ class BacktestResult:
             "cost_share": round(self.total_costs / gross, 3) if gross else None,
             "drawdown_halt_days": self.drawdown_halt_days,
             "daily_loss_halt_days": self.daily_loss_halt_days,
+            "exposure_pct": round(self.days_in_market / len(self.equity_curve) * 100, 1) if self.equity_curve else 0.0,
         }
 
 
@@ -242,6 +244,8 @@ def run_backtest(
 
         equity = cash + qty * close
         res.equity_curve.append((t, equity))
+        if qty > 0:
+            res.days_in_market += 1
         peak = max(peak, equity)
         if peak - equity >= risk.drawdown_limit_krw(peak):
             res.drawdown_halt_days += 1
