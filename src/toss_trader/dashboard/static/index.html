@@ -419,7 +419,8 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     if (s.halt_state === "HALT_ALL") return ["critical", "전체 중지 상태라 주문하지 않습니다", s.halt_reason + " — 원인을 확인한 뒤 위 배너에서 재개하세요."];
     if (s.halt_state === "HALT_BUY") {
       const auto = /^(API_ERRORS|PRICE_DELAYED|CLOCK_SKEW|RECONCILIATION_FAILED)/.test(s.halt_reason);
-      return ["serious", "매수 중지 상태라 새로 사지 않습니다", s.halt_reason + (auto ? " — 일시적 문제라 원인이 10분 넘게 사라지면 자동으로 풀립니다." : " — 원인을 확인한 뒤 위 배너에서 재개하세요.")];
+      const hint = /^CLOCK_SKEW/.test(s.halt_reason) ? " PC 시계가 서버와 다릅니다: Windows 설정 > 시간 및 언어 > 날짜 및 시간 > '지금 동기화'." : "";
+      return ["serious", "매수 중지 상태라 새로 사지 않습니다", s.halt_reason + (auto ? " — 일시적 문제라 원인이 10분 넘게 사라지면 자동으로 풀립니다." : " — 원인을 확인한 뒤 위 배너에서 재개하세요.") + hint];
     }
     if (s.halt_state === "HALT_BUY_TODAY") return ["warning", "오늘은 매수 중지입니다", s.halt_reason + " — 내일 자동으로 풀립니다."];
     if (s.mode === "observe") return ["warning", "관찰 모드: 판단만 하고 주문은 하지 않습니다", "아래 '운영 모드'에서 페이퍼로 바꾸면 가상 돈으로 사고팝니다."];

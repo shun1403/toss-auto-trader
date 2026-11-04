@@ -24,7 +24,6 @@ from toss_trader.config import Mode, RiskConfig
 from toss_trader.money import estimate_commission, is_valid_tick
 
 APPROVAL_TTL = timedelta(seconds=60)
-MAX_CLOCK_SKEW_SEC = 2.0
 MAX_CONSECUTIVE_API_ERRORS = 3
 ALLOWED_LISTING_STATUS = {None, "LISTED", "NORMAL", "ACTIVE"}
 PATH_CHECK_MAX_PRICE_RATIO = Decimal("0.90")
@@ -352,7 +351,7 @@ def _check_halt(req, ctx, risk, out, is_buy):
         out.fail(Reject.API_FORBIDDEN)
     if s.ip_changed:
         out.fail(Reject.IP_CHANGED)
-    if s.clock_skew_sec is None or abs(s.clock_skew_sec) > MAX_CLOCK_SKEW_SEC:
+    if s.clock_skew_sec is None or abs(s.clock_skew_sec) > float(risk.max_clock_skew_sec):
         out.fail(Reject.CLOCK_SKEW, f"{s.clock_skew_sec}")
 
 
@@ -375,7 +374,7 @@ def _check_price_freshness(req, ctx, risk, out, is_buy):
         out.fail(Reject.PRICE_MISSING)
         return
     age = (ctx.now - ctx.price_at).total_seconds()
-    if age > risk.price_max_age_sec or age < -MAX_CLOCK_SKEW_SEC:
+    if age > risk.price_max_age_sec or age < -float(risk.max_clock_skew_sec):
         out.fail(Reject.PRICE_STALE, f"{age:.1f}s")
 
 

@@ -75,7 +75,7 @@ def health(**kw):
         (dict(forbidden=True), HaltState.HALT_ALL, "API_FORBIDDEN"),
         (dict(consecutive_api_errors=3), HaltState.HALT_BUY, "API_ERRORS"),
         (dict(price_delayed=True), HaltState.HALT_BUY, "PRICE_DELAYED"),
-        (dict(clock_skew_sec=-2.5), HaltState.HALT_BUY, "CLOCK_SKEW"),
+        (dict(clock_skew_sec=-5.5), HaltState.HALT_BUY, "CLOCK_SKEW"),
         (dict(reconciliation_ok=False), HaltState.HALT_BUY, "RECONCILIATION_FAILED"),
         (dict(oldest_unknown_age_sec=300), HaltState.HALT_BUY, "UNKNOWN_ORDER"),
         (dict(order_attempts_last_minute=4), HaltState.HALT_BUY, "ORDER_RATE"),

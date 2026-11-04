@@ -60,4 +60,12 @@ Write-Host "서비스 시작" -ForegroundColor Cyan
 & $nssm start toss-trader | Out-Null
 Start-Sleep -Seconds 3
 Write-Host "서비스 상태: $(& $nssm status toss-trader)"
+
+Write-Host "대시보드 다시 시작 (새 화면 반영)" -ForegroundColor Cyan
+Stop-ScheduledTask -TaskPath "\toss-trader\" -TaskName "dashboard" -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*toss_trader.control dashboard*" } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Start-Sleep -Seconds 1
+Start-ScheduledTask -TaskPath "\toss-trader\" -TaskName "dashboard" -ErrorAction SilentlyContinue
 Write-Host "업데이트 완료. 대시보드: http://127.0.0.1:8765" -ForegroundColor Green

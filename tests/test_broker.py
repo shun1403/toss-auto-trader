@@ -218,6 +218,17 @@ async def test_clock_skew_recorded_from_date_header(env, token_route, base_url, 
     assert client.clock_skew_sec == pytest.approx(5, abs=1)
 
 
+async def test_clock_skew_compensates_for_whole_second_date_header(env, token_route, base_url, clock):
+    """서버가 정확히 같은 시각이어도 Date 헤더는 초 단위로 잘린다 → 평균 0.5초 보정으로 오차가 1초 안쪽."""
+    client, _ = env
+    exact = clock()
+    token_route.get(f"{base_url}/api/v1/accounts").mock(
+        return_value=httpx.Response(200, headers={"Date": formatdate(int(exact), usegmt=True)}, json={"result": []})
+    )
+    await client.get_accounts()
+    assert abs(client.clock_skew_sec) <= 1.0
+
+
 def test_unknown_order_status_is_allowed():
     order = Order.model_validate({"orderId": "o1", "symbol": "496080", "status": "BRAND_NEW_STATE"})
     assert order.status == "BRAND_NEW_STATE"
