@@ -1,3 +1,10 @@
+# 이 PC의 설정 (예시 파일과 events.toml만 저장소에서 관리)
+config/app.toml
+config/risk.toml
+config/strategy.toml
+config/news.toml
+spec/
+
 # Secrets
 .env
 .env.*

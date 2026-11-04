@@ -22,11 +22,37 @@ if ($AfterPull) {
     Write-Host "새 업데이트 스크립트로 이어서 진행합니다" -ForegroundColor Cyan
 } elseif ($git -and (Test-Path (Join-Path $InstallDir ".git"))) {
     $before = (Get-FileHash $self).Hash
+    $headBefore = (git -C $InstallDir rev-parse HEAD)
+    # 직접 고친 파일(문서 등)이 있으면 pull이 멈춘다 → 잠시 보관했다가, 업데이트와 겹치지 않으면 되돌려 놓는다
+    $dirty = git -C $InstallDir status --porcelain --untracked-files=no
+    $stashed = $false
+    if ($dirty) {
+        Write-Host "직접 바뀐 파일이 있어 잠시 보관합니다:" -ForegroundColor Yellow
+        $dirty | ForEach-Object { Write-Host "  $_" }
+        git -C $InstallDir stash push -m "update.bat 자동 보관 $(Get-Date -Format yyyyMMdd-HHmm)" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "변경 파일 보관 실패 (git status로 확인)" }
+        $stashed = $true
+    }
     Write-Host "최신 코드 받는 중 (git pull)" -ForegroundColor Cyan
     git -C $InstallDir fetch --prune
     if ($Branch) { git -C $InstallDir checkout $Branch }
     git -C $InstallDir pull --ff-only
-    if ($LASTEXITCODE -ne 0) { throw "git pull 실패. 직접 수정한 파일이 있는지 확인하세요 (git status)." }
+    if ($LASTEXITCODE -ne 0) {
+        if ($stashed) { git -C $InstallDir stash pop | Out-Null }
+        throw "git pull 실패. git status 결과를 확인하세요."
+    }
+    if ($stashed) {
+        $mine = @(git -C $InstallDir stash show --name-only "stash@{0}")
+        $theirs = @(git -C $InstallDir diff --name-only $headBefore HEAD)
+        $both = @($mine | Where-Object { $theirs -contains $_ })
+        if ($both.Count -eq 0) {
+            git -C $InstallDir stash pop | Out-Null
+            Write-Host "직접 바꾼 파일을 되돌려 놓았습니다" -ForegroundColor Green
+        } else {
+            Write-Host "업데이트가 같은 파일을 바꿔서, 직접 바꾼 내용은 보관함에 남겨 두었습니다: $($both -join ', ')" -ForegroundColor Yellow
+            Write-Host "  내용 보기: git -C $InstallDir stash show -p stash@{0}" -ForegroundColor Yellow
+        }
+    }
     if ((Get-FileHash $self).Hash -ne $before) {
         # 이 스크립트 자체가 바뀌었으면 새 버전으로 나머지 단계를 실행한다(지금 도는 것은 옛 버전)
         & powershell -NoProfile -ExecutionPolicy Bypass -File $self -InstallDir $InstallDir -AfterPull
