@@ -76,8 +76,9 @@ def _minutes(t: time) -> int:
 
 def run_orb(
     days: dict[date, list[MinuteBar]], p: OrbParams, risk: RiskConfig, *, commission_rate: Decimal,
-    start: date | None = None, end: date | None = None,
+    start: date | None = None, end: date | None = None, trade_days: set[date] | None = None,
 ) -> BacktestResult:
+    """`trade_days`가 있으면 그 날에만 매매한다(예: 일봉 상승 추세인 날)."""
     res = BacktestResult(initial=risk.initial_capital_krw)
     cash = risk.initial_capital_krw
     range_end = 9 * 60 + p.range_minutes
@@ -87,7 +88,8 @@ def run_orb(
         bars = days[d]
         rng = [b for b in bars if _minutes(b.at.time()) < range_end]
         rest = [b for b in bars if _minutes(b.at.time()) >= range_end]
-        if len(rng) < p.range_minutes * 0.8 or not rest:  # 범위 봉이 모자라면(늦은 개장·데이터 누락) 그날은 쉼
+        skip = trade_days is not None and d not in trade_days
+        if skip or len(rng) < p.range_minutes * 0.8 or not rest:  # 범위 봉이 모자라면(늦은 개장·데이터 누락) 그날은 쉼
             res.equity_curve.append((d, cash))
             continue
         hi, lo = max(b.high for b in rng), min(b.low for b in rng)
