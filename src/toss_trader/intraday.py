@@ -35,6 +35,7 @@ class MinuteBar:
     high: int
     low: int
     close: int
+    volume: int = 0  # 예전 파일(거래량 열 없음)은 0
 
 
 @dataclass(frozen=True)
@@ -50,15 +51,16 @@ def save_minutes_csv(path: Path, bars: list[MinuteBar]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["datetime", "open", "high", "low", "close"])
+        w.writerow(["datetime", "open", "high", "low", "close", "volume"])
         for b in bars:
-            w.writerow([b.at.isoformat(), b.open, b.high, b.low, b.close])
+            w.writerow([b.at.isoformat(), b.open, b.high, b.low, b.close, b.volume])
 
 
 def load_minutes_csv(path: Path) -> list[MinuteBar]:
     with path.open(encoding="utf-8") as f:
         return [MinuteBar(datetime.fromisoformat(r["datetime"]).astimezone(KST), int(Decimal(r["open"])),
-                          int(Decimal(r["high"])), int(Decimal(r["low"])), int(Decimal(r["close"])))
+                          int(Decimal(r["high"])), int(Decimal(r["low"])), int(Decimal(r["close"])),
+                          int(Decimal(r.get("volume") or 0)))
                 for r in csv.DictReader(f)]
 
 

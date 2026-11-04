@@ -6,6 +6,7 @@
 - `--emit-forecast-inputs DIR`: 롤링 예측용 입력 JSON을 5거래일 간격으로 만든다(그 시점까지 데이터만).
 - `--start auto|YYYY-MM-DD`: 평가 시작일. auto는 KOSPI·수급·SPY가 모두 갖춰지고 지표 기간이 지난 첫날.
 - `--kr-momentum`: 국장 장중 모멘텀(첫 30분 → 마지막 30분). data/<코드>_1m.csv 필요, --kr-symbols
+- `--kr-etf-rotation`: 국내 ETF 여러 개 오가는 단타(backfill.py --minutes kr-etf-universe 필요)
 - `--stocks-in-play`: 거래 몰린 미국 주식 5분 시가 범위 돌파(backfill.py --minutes us-universe 필요)
 - `--us-intraday`: 미장 단타 백테스트(SPY·QQQ·NVDA·TSLA 등, data/<티커>_1m.csv 필요). --us-symbols, --us-commission
 - `--short-term`: 단기 매매 후보 비교(장중 5가지 + 하루씩 2가지, 숫자 고정). 1분봉과 일봉 둘 다 사용
@@ -134,6 +135,7 @@ def main() -> int:
     p.add_argument("--us-intraday", action="store_true", help="미장 단타 백테스트 — 미국 종목 1분봉 필요")
     p.add_argument("--kr-momentum", action="store_true", help="국장 장중 모멘텀 백테스트 — 1분봉 필요")
     p.add_argument("--stocks-in-play", action="store_true", help="거래 몰린 미국 주식 5분 돌파 — 거래량 포함 1분봉 필요")
+    p.add_argument("--kr-etf-rotation", action="store_true", help="국내 ETF 여러 개 오가는 단타 — 거래량 포함 1분봉 필요")
     p.add_argument("--kr-symbols", default="496080,069500,229200,091160")
     p.add_argument("--us-symbols", default="SPY,QQQ,NVDA,TSLA")
     p.add_argument("--us-commission", default="0.001", help="미국 주식 수수료율(한 번에). GET /commissions로 확인한 값")
@@ -141,6 +143,22 @@ def main() -> int:
     p.add_argument("--grid", default=None, help="탐색 조합 JSON 파일")
     args = p.parse_args()
     config = load_config(args.config_dir)
+    if args.kr_etf_rotation:
+        from toss_trader.intraday import load_minutes_csv
+        from toss_trader.kr_etf_rotation import load_universe, write_rotation_report
+
+        upath = Path(args.data_dir) / "kr_etf_universe.csv"
+        if not upath.exists():
+            print(f"후보 목록 없음: {upath} → 먼저 backfill.py --out {args.data_dir} --minutes kr-etf-universe")
+            return 1
+        uni = load_universe(upath)
+        bars = {s: load_minutes_csv(Path(args.data_dir) / f"{s}_1m.csv") for s, _ in uni
+                if (Path(args.data_dir) / f"{s}_1m.csv").exists()}
+        print(f"1분봉 있는 ETF {len(bars)}/{len(uni)}개")
+        path = write_rotation_report(bars, dict(uni), config.risk, Path(args.reports_dir),
+                                     commission_rate=Decimal(args.commission))
+        print(f"국내 ETF 단타 보고서: {path}")
+        return 0
     if args.stocks_in_play:
         from toss_trader.stocks_in_play import US_UNIVERSE, write_sip_report
         from toss_trader.us_intraday import load_us_minutes

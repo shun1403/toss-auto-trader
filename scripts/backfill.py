@@ -7,6 +7,7 @@ KOSPI 투자자별 매매대금을 페이징 수집해 data/*.csv로 저장한�
     --minutes 496080       1분봉을 받을 수 있는 만큼 받아 data/496080_1m.csv로 저장(단타 백테스트용)
     --minutes SPY,QQQ,NVDA,TSLA   미국 종목은 달러 소수점·거래량 그대로 data/<티커>_1m.csv로 저장(미장 단타 백테스트용)
     --minutes us-universe         거래 몰린 종목 백테스트용 미국 주식 약 30개를 한 번에
+    --minutes kr-etf-universe     토스 섹터별 ETF 중 국내 주식형 거래대금 상위 40개를 골라(data/kr_etf_universe.csv) 한 번에
 """
 
 from __future__ import annotations
@@ -58,7 +59,7 @@ async def fetch_minute_bars(fetch_page) -> list[MinuteBar]:
             if not isinstance(c.time, datetime):
                 continue
             at = c.time.astimezone(KST)
-            out[at] = MinuteBar(at, int(c.open), int(c.high), int(c.low), int(c.close))
+            out[at] = MinuteBar(at, int(c.open), int(c.high), int(c.low), int(c.close), int(c.volume or 0))
         if not page.next_before or not page.candles or page.next_before == before:
             break
         before = page.next_before
@@ -107,6 +108,13 @@ async def main() -> int:
                 from toss_trader.stocks_in_play import US_UNIVERSE
 
                 syms = list(US_UNIVERSE)
+            elif syms == ["kr-etf-universe"]:  # 국내 ETF 여러 개 오가는 단타 백테스트용
+                from toss_trader.kr_etf_rotation import build_universe, save_universe
+
+                uni = await build_universe(c)
+                save_universe(out / "kr_etf_universe.csv", uni)
+                print(f"국내 ETF 후보 {len(uni)}개: " + ", ".join(f"{n}({s})" for s, n in uni))
+                syms = [s for s, _ in uni]
             for sym in syms:
                 if not sym.isdigit():  # 미국 종목
                     try:
