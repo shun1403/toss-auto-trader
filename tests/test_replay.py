@@ -499,3 +499,38 @@ async def test_trader_records_last_quote_for_dashboard(tmp_path):
     await w.tick_at(10, 0, 1)
     q = json.loads(w.ledger.get_state("last_quote"))
     assert q["symbol"] == "496080" and q["price"] == 26_105 and not q["stale"]
+
+
+async def test_sell_now_sells_all_and_can_pause_buys(tmp_path):
+    w = World(tmp_path)
+    write_insights(w.insights, DAY1)
+    await w.app.startup()
+    await w.tick_at(15, 0, 1)
+    w.paper.on_trade("496080", 26_100, 3)
+    await w.drain()
+    assert w.ledger.position("496080").qty == 3
+    w.ledger.set_state("sell_now_requested", json.dumps({"at": w.clock().isoformat(), "pause": True}))
+    await w.tick_at(15, 0, 3)
+    sell = [i for i in w.intents() if i["side"] == "SELL"]
+    assert len(sell) == 1 and sell[0]["qty"] == 3 and sell[0]["limit_price"] == 26_100
+    assert w.ledger.get_state("buy_paused") == "1" and w.alerts("BUY_PAUSED") == 1
+    w.paper.on_trade("496080", 26_105, 3)
+    await w.drain()
+    assert w.ledger.position("496080").qty == 0
+    # 다음 날 판단이 매수여도 일시정지 중이면 사지 않는다
+    day2 = DAY1 + timedelta(days=1)
+    write_insights(w.insights, day2)
+    await w.tick_at(15, 0, 1, day=day2)
+    assert [i for i in w.intents() if i["side"] == "BUY" and i["created_at"].startswith(day2.isoformat())] == []
+    w.ledger.set_state("buy_paused", None)
+    w.app._done.discard((day2, "decision_1500"))
+    await w.tick_at(15, 0, 5, day=day2)
+    assert [i for i in w.intents() if i["side"] == "BUY" and i["created_at"].startswith(day2.isoformat())]
+
+
+async def test_sell_now_skips_without_position(tmp_path):
+    w = World(tmp_path, start=(10, 0))
+    await w.app.startup()
+    w.ledger.set_state("sell_now_requested", json.dumps({"at": w.clock().isoformat(), "pause": False}))
+    await w.tick_at(10, 0, 1)
+    assert w.intents() == [] and w.alerts("SELL_NOW_SKIPPED") == 1

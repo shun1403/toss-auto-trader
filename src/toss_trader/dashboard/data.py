@@ -146,6 +146,7 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
         "now": now.isoformat(),
         "schedule": schedule,
         "profiles": profiles,
+        "buy_paused": ledger.get_state("buy_paused") == "1",
         "symbol": risk.whitelist[0],
         "mode": effective_mode(config, ledger).value,
         "config_mode": config.app.mode.value,

@@ -182,3 +182,16 @@ def test_holdings_exit_rule_follows_current_profile(demo):
     ledger = Ledger.open(config.app.paths.db_path)
     [h] = snapshot(config, ledger, NOW, base / "config")["holdings"]
     assert h["exit_rule"].startswith("전략으로는 팔지 않음")
+
+
+def test_sell_now_and_resume_actions(server):
+    srv, token, config = server
+    h = {"X-CSRF-Token": token}
+    status, body = req(srv, "POST", "/api/action/sell_now", {"pause": True}, h)
+    assert status == 200, body
+    ledger = Ledger.open(config.app.paths.db_path)
+    assert json.loads(ledger.get_state("sell_now_requested"))["pause"] is True
+    ledger.set_state("buy_paused", "1")
+    assert json.loads(req(srv, "GET", "/api/snapshot")[1])["buy_paused"] is True
+    assert req(srv, "POST", "/api/action/resume_buys", {}, h)[0] == 200
+    assert json.loads(req(srv, "GET", "/api/snapshot")[1])["buy_paused"] is False

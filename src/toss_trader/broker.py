@@ -69,6 +69,7 @@ class RateGroup(StrEnum):
     ORDER = "ORDER"
     ORDER_HISTORY = "ORDER_HISTORY"
     ORDER_INFO = "ORDER_INFO"
+    SECTOR = "SECTOR"
 
 
 # 초당 요청 수 (4.2절). 한도는 예고 없이 바뀔 수 있어 여유 없이 표기값 그대로 둔다.
@@ -86,6 +87,7 @@ RATE_LIMITS: dict[RateGroup, float] = {
     RateGroup.ORDER: 10,
     RateGroup.ORDER_HISTORY: 5,
     RateGroup.ORDER_INFO: 6,
+    RateGroup.SECTOR: 2,  # 명세에 수치 없음 → 보수적으로
 }
 ORDER_INFO_OPENING_RATE = 3
 ORDER_INFO_OPENING_WINDOW = (dtime(9, 0), dtime(9, 10))
@@ -104,6 +106,7 @@ _ROUTES: list[tuple[str, re.Pattern[str], RateGroup]] = [
     ("POST", re.compile(r"^/api/v1/orders(/[^/]+/(modify|cancel))?$"), RateGroup.ORDER),
     ("GET", re.compile(r"^/api/v1/orders(/[^/]+)?$"), RateGroup.ORDER_HISTORY),
     ("GET", re.compile(r"^/api/v1/(buying-power|sellable-quantity|commissions)$"), RateGroup.ORDER_INFO),
+    ("GET", re.compile(r"^/api/v1/sectors"), RateGroup.SECTOR),
 ]
 
 
@@ -408,6 +411,15 @@ class TossClient:
     async def get_prices(self, symbols: list[str]) -> list[Price]:
         data = await self.request("GET", "/api/v1/prices", params={"symbols": ",".join(symbols)})
         return TypeAdapter(list[Price]).validate_python(_as_list(data, "prices", "items"))
+
+    async def get_sectors(self, market: str = "KR") -> list[dict[str, Any]]:
+        """토스증권 섹터 분류(depth 0 대분류, 1 중분류, 2 소분류)."""
+        return _as_list(await self.request("GET", "/api/v1/sectors", params={"marketCountry": market}), "sectors")
+
+    async def get_sector_etfs(self, sector_id: str, market: str = "KR") -> list[dict[str, Any]]:
+        """섹터 관련 ETF(직전 분기 시가총액 큰 순). 심볼·이름만."""
+        data = await self.request("GET", f"/api/v1/sectors/{sector_id}/etfs", params={"marketCountry": market})
+        return _as_list(data, "etfs")
 
     async def get_orderbook(self, symbol: str) -> Orderbook:
         return Orderbook.model_validate(await self.request("GET", "/api/v1/orderbook", params={"symbol": symbol}))

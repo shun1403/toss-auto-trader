@@ -82,6 +82,17 @@ class DashboardActions:
                 ledger.set_state("profile_requested", json.dumps({"profile": prof.key, "at": self.now().isoformat()}))
                 ledger.log_event("INFO", "PROFILE_REQUESTED", prof.key)
                 return True, f"{prof.label}(v{prof.version})로 바꿉니다. 트레이더가 다시 시작해서 10초쯤 뒤 반영됩니다."
+            if action == "sell_now":
+                if effective_mode(self.cfg, ledger).value == "observe":
+                    return False, "관찰 모드에서는 주문하지 않습니다."
+                pause = bool(body.get("pause"))
+                ledger.set_state("sell_now_requested", json.dumps({"at": self.now().isoformat(), "pause": pause}))
+                ledger.log_event("INFO", "SELL_NOW_REQUESTED", "pause" if pause else "")
+                return True, "전량 매도를 요청했습니다. 몇 초 뒤 주문 내역에 나옵니다." + (" 이후 매수는 멈춥니다." if pause else "")
+            if action == "resume_buys":
+                ledger.set_state("buy_paused", None)
+                ledger.log_event("INFO", "BUY_RESUMED", "dashboard")
+                return True, "매수를 다시 시작합니다. 다음 판단 시각부터 적용됩니다."
             if action == "decide_now":
                 ledger.set_state("decide_now_requested", self.now().isoformat())
                 ledger.log_event("INFO", "DECIDE_NOW_REQUESTED", "dashboard")
