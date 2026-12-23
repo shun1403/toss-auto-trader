@@ -10,7 +10,7 @@
 > 이 시스템은 손실 통제와 실행 정확성을 목표로 하며 **수익을 보장하지 않습니다.**
 > 처음에는 **관찰 모드**로 설치되어 실제 주문을 하지 않습니다.
 
-![대시보드](docs/images/dashboard-desktop-light.png)
+<p align="center"><img src="docs/images/dashboard-desktop-light.png" width="860" alt="대시보드"></p>
 
 ---
 
@@ -75,9 +75,9 @@ ZIP으로 받은 경우에는 새 ZIP을 풀고 `setup.bat`을 다시 실행하�
 | 운영 모드 | 관찰 / 페이퍼 / 승인 전환(자동은 설정 파일로만) |
 | 격리된 입금 | 분배금으로 편입 / 제외 |
 
-<p>
-  <img src="docs/images/dashboard-desktop-dark.png" width="64%" alt="다크 모드">
-  <img src="docs/images/dashboard-mobile.png" width="30%" alt="좁은 화면">
+<p align="center">
+  <img src="docs/images/dashboard-desktop-dark.png" width="68%" alt="다크 모드">
+  <img src="docs/images/dashboard-mobile.png" width="24%" alt="좁은 화면">
 </p>
 
 예시 데이터로 미리 보기(실제 DB·API를 건드리지 않음): `uv run python scripts/demo_dashboard.py`
