@@ -224,9 +224,20 @@ class Freshness(_Strict):
     news_max_age_min: int = 60
 
 
-class Sizing(_Strict):
-    """비중 상한: 한 번에 사는 금액을 평가자산의 이 비율 이하로 제한한다(100이면 예산 전부)."""
+SizingMode = Literal["all_in", "half_kelly"]
+# 실거래(approve·auto) 모드에서 쓸 수 없는 비중 방식. 여기서 빼려면 docs/LIVE_READINESS.md의 관문
+# (백테스트 합격, 페이퍼 10거래일)을 통과한 뒤 사용자가 결정하고 코드로 바꾼다 — 설정값으로는 못 푼다.
+PAPER_ONLY_SIZING_MODES: frozenset[str] = frozenset({"half_kelly"})
 
+
+class Sizing(_Strict):
+    """비중. mode = all_in: 살 때 예산 전부(상한 max_position_pct), 전량 매수·전량 매도.
+    mode = half_kelly: [kelly]로 목표 비중을 정하고 [rebalance]로 그 비중에 맞춘다(페이퍼 전용).
+
+    max_position_pct는 두 방식 모두의 비중 상한이다(평가자산 대비 %).
+    """
+
+    mode: SizingMode = "all_in"
     max_position_pct: Decimal = Decimal("100")
 
     @field_validator("max_position_pct")
@@ -235,6 +246,60 @@ class Sizing(_Strict):
         if not Decimal("1") <= v <= Decimal("100"):
             raise ValueError("max_position_pct는 1~100")
         return v
+
+
+class KellyRule(_Strict):
+    """켈리 목표 비중(sizing.py). w = multiplier × (기대 초과수익 ÷ 수익률 분산), 0 ~ 상한으로 자른다.
+
+    기대 초과수익(하루) = min(shrinkage × (표본 평균 − 무위험), 상한). 표본 평균은 오차가 커서
+    그대로 쓰지 않는다(docs/KELLY_REBALANCE.md).
+    """
+
+    multiplier: Decimal = Decimal("0.5")  # 켈리 배수. 0.5 = 하프 켈리
+    max_weight_pct: Decimal = Decimal("100")  # 목표 비중 상한(%). sizing.max_position_pct와 둘 중 작은 쪽을 쓴다
+    mean_window_days: int = 250  # 기대 수익 추정 창(거래일, D-1까지)
+    var_window_days: int = 60  # 분산 추정 창(거래일, D-1까지)
+    min_samples: int = 60  # 수익률 표본이 이보다 적으면 목표 비중 0
+    risk_free_pct: Decimal = Decimal("2.5")  # 연 무위험 수익률(%)
+    shrinkage: Decimal = Decimal("0.5")  # 표본 초과수익에 곱하는 축소 계수(0 = 전혀 안 믿음, 1 = 그대로)
+    max_excess_return_pct: Decimal = Decimal("6")  # 연 기대 초과수익 상한(%)
+    use_forecast: bool = False  # true면 Timestral 중앙값이 더 낮을 때 그 값을 쓴다(비중을 줄이는 쪽으로만)
+
+    @model_validator(mode="after")
+    def _check(self) -> KellyRule:
+        if not Decimal("0") < self.multiplier <= Decimal("1"):
+            raise ValueError("kelly.multiplier는 0 초과 1 이하(1 초과는 풀 켈리보다 큰 베팅)")
+        if not Decimal("1") <= self.max_weight_pct <= Decimal("100"):
+            raise ValueError("kelly.max_weight_pct는 1~100(레버리지 없음)")
+        if not 20 <= self.var_window_days <= self.mean_window_days <= 750:
+            raise ValueError("20 ≤ kelly.var_window_days ≤ kelly.mean_window_days ≤ 750")
+        if not 20 <= self.min_samples <= self.mean_window_days:
+            raise ValueError("20 ≤ kelly.min_samples ≤ kelly.mean_window_days")
+        if not Decimal("0") <= self.risk_free_pct <= Decimal("20"):
+            raise ValueError("kelly.risk_free_pct는 0~20")
+        if not Decimal("0") <= self.shrinkage <= Decimal("1"):
+            raise ValueError("kelly.shrinkage는 0~1")
+        if not Decimal("0") < self.max_excess_return_pct <= Decimal("30"):
+            raise ValueError("kelly.max_excess_return_pct는 0 초과 30 이하")
+        return self
+
+
+class RebalanceRule(_Strict):
+    """리밸런싱(sizing.py). 현재 비중이 목표에서 허용 폭 이상 벗어나면 정수 주로 맞춘다."""
+
+    band_pct: Decimal = Decimal("10")  # 허용 폭(%p). 한 주의 비중보다 작으면 한 주 비중이 폭이 된다
+    min_interval_days: int = 5  # 마지막 체결 뒤 이 일수(달력일) 안에는 비중을 늘리지 않는다(줄이는 것은 바로)
+    min_trade_krw: int = 10_000  # 이보다 작은 금액의 거래는 하지 않는다(목표 0으로 전량 정리는 예외)
+
+    @model_validator(mode="after")
+    def _check(self) -> RebalanceRule:
+        if not Decimal("1") <= self.band_pct <= Decimal("50"):
+            raise ValueError("rebalance.band_pct는 1~50")
+        if not 0 <= self.min_interval_days <= 60:
+            raise ValueError("rebalance.min_interval_days는 0~60")
+        if self.min_trade_krw < 0:
+            raise ValueError("rebalance.min_trade_krw는 0 이상")
+        return self
 
 
 class Schedule(_Strict):
@@ -300,8 +365,15 @@ class StrategyConfig(_Strict):
     veto: VetoRules = VetoRules()
     exit: ExitRules = ExitRules()
     sizing: Sizing = Sizing()
+    kelly: KellyRule = KellyRule()
+    rebalance: RebalanceRule = RebalanceRule()
     freshness: Freshness = Freshness()
     schedule: Schedule = Schedule()
+
+    @property
+    def paper_only(self) -> bool:
+        """실거래(approve·auto) 모드에서 쓸 수 없는 전략인지."""
+        return self.sizing.mode in PAPER_ONLY_SIZING_MODES
 
 
 # ---------------------------------------------------------------- news (6.5)
@@ -407,6 +479,19 @@ class Config(_Strict):
     news: NewsConfig = NewsConfig()
 
 
+def paper_only_block_reason(strategy: StrategyConfig, mode: Mode) -> str | None:
+    """페이퍼 전용 전략을 실거래 모드에서 쓰려 하면 거부 이유를, 아니면 None을 돌려준다.
+
+    설정을 읽을 때 막지 않고(그러면 긴급정지·상태 확인 CLI까지 못 쓴다) 쓰는 곳에서 막는다:
+    성향 선택(profiles.apply_profile), 모드 전환(control `mode approve`), 매수 판단·주문(evidence, main).
+    """
+    if strategy.paper_only and mode in (Mode.APPROVE, Mode.AUTO):
+        return (f"비중 방식 {strategy.sizing.mode}(전략 v{strategy.version})는 페이퍼 전용이다 — {mode.value} 모드에서는 "
+                "쓸 수 없다. 실거래 허용은 docs/LIVE_READINESS.md의 관문(백테스트 합격, 페이퍼 10거래일)을 통과한 뒤 "
+                "사용자가 따로 정한다")
+    return None
+
+
 _SECTIONS: dict[str, type[_Strict]] = {
     "app": AppConfig,
     "risk": RiskConfig,
@@ -418,6 +503,12 @@ _SECTIONS: dict[str, type[_Strict]] = {
 def _read_toml(path: Path) -> dict[str, Any]:
     with path.open("rb") as f:
         return tomllib.load(f)
+
+
+def load_app_config(config_dir: Path | str = "config") -> AppConfig:
+    """app.toml만 읽는다(다른 설정 파일이 잘못돼 있어도 모드를 알 수 있게)."""
+    path = Path(config_dir) / "app.toml"
+    return AppConfig.model_validate(_read_toml(path)) if path.exists() else AppConfig()
 
 
 def load_config(config_dir: Path | str = "config", *, use_examples: bool = False) -> Config:

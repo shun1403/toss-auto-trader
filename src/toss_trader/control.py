@@ -181,6 +181,12 @@ def cmd_mode(config: Config, mode: str) -> int:
     if mode not in CLI_MODES:
         print(f"알 수 없는 모드: {mode} (observe|paper|approve)", file=sys.stderr)
         return 2
+    from toss_trader.config import paper_only_block_reason
+
+    blocked = paper_only_block_reason(config.strategy, Mode(mode))
+    if blocked:
+        print(f"모드를 바꾸지 않았습니다: {blocked}. 먼저 set_profile.py로 다른 성향을 고르세요.", file=sys.stderr)
+        return 2
     ledger = _open(config)
     ledger.set_state("mode", mode)
     ledger.log_event("INFO", "MODE_CHANGED", mode)

@@ -14,6 +14,8 @@
 - `--compare`: 매매 방식 비교(지금 전략 vs 평균 회귀 vs 돌파 매매 vs 그냥 보유). 잠금 파일은 건드리지 않음
 - `--sweep`: 개발 구간에서만 설정 조합을 비교한다(검증 구간·잠금 파일은 건드리지 않음). `--grid FILE.json`으로 조합 지정
   예: {"exit.stop_loss_pct": ["3", "5"], "sizing.max_position_pct": ["50", "100"]}
+- `--kelly-compare`: 기존 성향 3종과 하프 켈리 성향을 나란히 비교(개발 구간만, 잠금 파일은 건드리지 않음).
+  `--kelly-multipliers 0.25,0.5,1.0`(켈리 배수), `--kelly-bands 10,20,30`(허용 폭 %). docs/KELLY_REBALANCE.md
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from toss_trader.backtest import (
     build_us_proxy,
     load_bars_csv,
     splice_proxy,
+    write_kelly_report,
     write_report,
     write_sweep_report,
 )
@@ -141,6 +144,9 @@ def main() -> int:
     p.add_argument("--us-commission", default="0.001", help="미국 주식 수수료율(한 번에). GET /commissions로 확인한 값")
     p.add_argument("--us-slippage-bps", default="3", help="시장가 체결 불리분(bp, 사고팔 때마다)")
     p.add_argument("--grid", default=None, help="탐색 조합 JSON 파일")
+    p.add_argument("--kelly-compare", action="store_true", help="기존 성향 3종 vs 하프 켈리(배수 × 허용 폭), 개발 구간만")
+    p.add_argument("--kelly-multipliers", default="0.25,0.5,1.0", help="켈리 배수 목록(0 초과 1 이하)")
+    p.add_argument("--kelly-bands", default="10,20,30", help="리밸런싱 허용 폭 목록(%%)")
     args = p.parse_args()
     config = load_config(args.config_dir)
     if args.kr_etf_rotation:
@@ -249,6 +255,15 @@ def main() -> int:
                                     commission_rate=Decimal(args.commission), warmup=args.warmup, start=start,
                                     notes=notes)
         print(f"비교 보고서: {path}")
+        return 0
+    if args.kelly_compare:
+        path = write_kelly_report(
+            data, config.strategy, config.risk, Path(args.reports_dir), commission_rate=Decimal(args.commission),
+            warmup=args.warmup, start=start, notes=notes,
+            multipliers=tuple(x.strip() for x in args.kelly_multipliers.split(",") if x.strip()),
+            bands=tuple(x.strip() for x in args.kelly_bands.split(",") if x.strip()),
+        )
+        print(f"하프 켈리 비교 보고서: {path}")
         return 0
     if args.sweep:
         grid = json.loads(Path(args.grid).read_text(encoding="utf-8")) if args.grid else None

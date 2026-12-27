@@ -145,7 +145,7 @@ def test_decide_now_action_sets_request(server):
 def test_profiles_in_snapshot_and_action(server, demo):
     srv, token, config = server
     snap = json.loads(req(srv, "GET", "/api/snapshot")[1])
-    assert [p["key"] for p in snap["profiles"]["items"]] == ["stable", "aggressive", "hold"]
+    assert [p["key"] for p in snap["profiles"]["items"]] == ["stable", "aggressive", "hold", "kelly"]
     assert snap["profiles"]["current"] == "stable" and not snap["profiles"]["pending"]
     h = {"X-CSRF-Token": token}
     assert req(srv, "POST", "/api/action/profile", {"name": "yolo"}, h)[0] == 400
