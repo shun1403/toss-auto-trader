@@ -99,6 +99,7 @@ ZIP으로 받은 경우에는 새 ZIP을 풀고 `setup.bat`을 다시 실행하�
 
 자세한 절차는 [docs/OPERATIONS.md](docs/OPERATIONS.md), 문제가 생기면 [docs/INCIDENT_RESPONSE.md](docs/INCIDENT_RESPONSE.md)를 봅니다.
 실거래 전에는 [docs/VALIDATION_TEMPLATE.md](docs/VALIDATION_TEMPLATE.md)를 채웁니다. 전체 설계는 [docs/PLAN.md](docs/PLAN.md)입니다.
+하프 켈리 비중 + 리밸런싱 성향(페이퍼 전용, 실제 데이터 검증 전)은 [docs/KELLY_REBALANCE.md](docs/KELLY_REBALANCE.md)에 있습니다.
 
 ### 실행 모드
 
@@ -173,6 +174,7 @@ src/toss_trader/
   insights/                   market_job · news_job · llm_client · events · forecast_input · reader
   main.py                     트레이더 서비스
   evidence.py strategy.py     근거 결합·근거 카드·청산 규칙·Signal
+  sizing.py                   하프 켈리 목표 비중·리밸런싱 판단 (순수 함수, 페이퍼 전용 성향)
   risk.py                     독립 위험 게이트 (ApprovedOrder 발급 유일 지점)
   execution.py approval.py    주문 상태 머신·승인
   paper_broker.py live_broker.py broker.py auth.py ws_client.py market_data.py
@@ -181,7 +183,7 @@ src/toss_trader/
 forecast/    Timestral 전용(별도 가상환경): forecast_job.py, rolling.py
 scripts/     setup.ps1, update.ps1, install_windows.ps1, fetch_spec.py, backfill.py, backtest.py,
              daily_report.py, healthcheck.py, ip_watch.py, backup.py, evidence_review.py, demo_dashboard.py
-docs/        PLAN.md, OPERATIONS.md, INCIDENT_RESPONSE.md, THIRD_PARTY.md, VALIDATION_TEMPLATE.md, images/
+docs/        PLAN.md, OPERATIONS.md, INCIDENT_RESPONSE.md, THIRD_PARTY.md, VALIDATION_TEMPLATE.md, KELLY_REBALANCE.md, images/
 state/ logs/ reports/ data/ tools/   (gitignore) 런타임 상태·로그·리포트·백테스트 데이터·설치 도구
 ```
 
