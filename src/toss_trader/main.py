@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
+from toss_trader import capital
 from toss_trader.approval import ApprovalQueue
 from toss_trader.config import Config, Mode, paper_only_block_reason
 from toss_trader.evidence import Decision, Dossier, EvidenceInputs, decide, save_dossier
@@ -32,7 +33,7 @@ from toss_trader.execution import Executor, IntentState, OPEN_STATES, OrderPort
 from toss_trader.insights.events import EventCheck, EventsFileError, check_events, load_events
 from toss_trader.insights.reader import read_insight
 from toss_trader.kill_switch import HealthInputs, KillSwitch, evaluate_auto_halts
-from toss_trader.ledger import Ledger
+from toss_trader.ledger import Ledger, LedgerError
 from toss_trader.logsetup import get_logger
 from toss_trader.market_data import Quote
 from toss_trader.money import round_to_tick
@@ -117,6 +118,8 @@ class TraderApp:
         self._done: set[tuple[date, str]] = set()
         self._last_minute: datetime | None = None
         self.restart_requested = False  # 전략 성향을 바꾼 뒤 설정을 다시 읽으려고 스스로 재시작(NSSM이 다시 띄움)
+        # 페이퍼·관찰 모드에서 배정금을 늘릴 때 가상 계좌에 돈을 넣는 함수(실거래에서는 None: 실제 입금만 편입)
+        self.paper_deposit: Callable[[int], None] | None = None
 
     # ------------------------------------------------------------ 시작·주기
 
@@ -145,6 +148,7 @@ class TraderApp:
         await self._handle_decide_now()
         await self._handle_sell_now()
         await self._handle_profile_request()
+        await self._handle_capital_request()
         await self.approvals.process_granted()
         for j in self.jobs:
             key = (now.date(), j.name)
@@ -161,6 +165,7 @@ class TraderApp:
             self._last_minute = now
             self._expire_approvals()
             await self._auto_halts()
+            self._warn_events_file(now)
 
     async def on_trade(self, symbol: str, price: int, at: datetime) -> None:
         if self.cfg.strategy.entry.rule != "trend":
@@ -361,13 +366,19 @@ class TraderApp:
         if price is None:
             return None, None
         equity = self.ledger.strategy_cash() + sum(p.qty * price for p in self.ledger.positions())
-        prev = self.ledger.conn.execute("SELECT MAX(peak_equity) FROM daily_risk").fetchone()[0]
-        peak = max(prev or self.ledger.initial_capital(), equity)
+        # 최고점은 가장 최근 기록에서 잇는다. 배정금을 바꾸면 그 기록을 새 기준으로 옮겨 적으므로(capital.apply_change)
+        # 변경액이 낙폭이나 새 최고점으로 잡히지 않는다. 기록이 없으면 운용 원금에서 시작한다.
+        base = self.ledger.capital_base()
+        prev = self.ledger.recorded_peak_equity()
+        peak = max(prev if prev is not None else base, equity)
         self.ledger.conn.execute(
-            "INSERT INTO daily_risk(date, realized_pnl, peak_equity, equity, halt_state) VALUES (?,?,?,?,?) "
+            "INSERT INTO daily_risk(date, realized_pnl, peak_equity, equity, halt_state, capital_base) "
+            "VALUES (?,?,?,?,?,?) "
             "ON CONFLICT(date) DO UPDATE SET realized_pnl=excluded.realized_pnl, peak_equity=excluded.peak_equity, "
-            "equity=excluded.equity, halt_state=excluded.halt_state, updated_at=excluded.updated_at",
-            (today.isoformat(), self.ledger.realized_pnl_net_on(today), peak, equity, self.kill.halt_state(today).value),
+            "equity=excluded.equity, halt_state=excluded.halt_state, capital_base=excluded.capital_base, "
+            "updated_at=excluded.updated_at",
+            (today.isoformat(), self.ledger.realized_pnl_net_on(today), peak, equity,
+             self.kill.halt_state(today).value, base),
         )
         return equity, peak
 
@@ -481,6 +492,107 @@ class TraderApp:
         self.notifier.info("PROFILE_CHANGED", f"{lines[0]} — 트레이더를 다시 시작합니다")
         self.restart_requested = True
 
+    async def _handle_capital_request(self) -> None:
+        """대시보드 '운용 자금 늘리기·줄이기'. 대사를 다시 한 뒤, 계좌에 그 돈이 실제로 있을 때만 원장에 적는다."""
+        raw = self.ledger.get_state(capital.REQUEST_KEY)
+        if not raw:
+            return
+        self.ledger.set_state(capital.REQUEST_KEY, None)
+        now = self.now()
+        rid = None
+        try:
+            req = capital.parse_request(raw)
+            rid = req.id
+            if (now - req.at).total_seconds() > capital.REQUEST_MAX_AGE_SEC:
+                raise capital.CapitalRequestError("요청한 지 오래돼 처리하지 않았습니다. 다시 요청하세요.")
+            ok, message = True, await self._apply_capital(req, now)
+        except (capital.CapitalRequestError, LedgerError) as e:
+            ok, message = False, str(e)
+        except Exception as e:  # 판단할 수 없으면 바꾸지 않는다
+            log.exception("capital_request_failed")
+            ok, message = False, f"처리 중 오류가 나서 바꾸지 않았습니다 ({type(e).__name__})"
+        self.ledger.set_state(capital.RESULT_KEY, json.dumps(
+            {"id": rid, "ok": ok, "message": message, "at": now.isoformat()}, ensure_ascii=False))
+        if ok:
+            self.notifier.info("CAPITAL_CHANGED", message)
+        else:
+            self.ledger.log_event("WARN", "CAPITAL_REJECTED", message)
+            self.notifier.warn("CAPITAL_REJECTED", f"운용 자금을 바꾸지 않았습니다: {message}")
+
+    async def _apply_capital(self, req: capital.CapitalRequest, now: datetime) -> str:
+        fail = capital.CapitalRequestError
+        virtual = self.port_kind == "paper"
+        if virtual != (self.mode() in (Mode.PAPER, Mode.OBSERVE)):
+            raise fail("운영 모드를 바꾼 뒤 트레이더를 아직 재시작하지 않았습니다. 재시작한 뒤 다시 요청하세요.")
+        if not await self.reconcile("capital"):  # 방금 들어온 입금도 여기서 격리로 잡힌다
+            raise fail("원장과 계좌가 맞지 않습니다(대사 불일치). 원인을 해결한 뒤 다시 요청하세요.")
+        try:
+            broker_cash = await self.reconciler.account.cash_buying_power()
+        except Exception as e:
+            raise fail(f"계좌 현금을 확인하지 못했습니다 ({type(e).__name__}).") from e
+        today = now.date()
+        quote = await self.gw.quote(self.symbol)
+        self._update_equity(quote.price if not quote.stale else None, today)  # 시세가 최신이면 평가부터 맞춘다
+        reservation = self.executor.open_buy_reservation_krw(self.commission)
+        cash0, base0, outside0 = (self.ledger.strategy_cash(), self.ledger.capital_base(),
+                                  self.ledger.excluded_external_cash_krw())
+        proportional = self.cfg.risk.max_drawdown_pct is not None
+        common = dict(today=today, at=now.isoformat(), proportional=proportional,
+                      halt_state=self.kill.halt_state(today).value)
+        if req.kind == "in":
+            short = req.amount - outside0
+            if short > 0 and not virtual:
+                raise fail(f"계좌에 운용하지 않는 돈이 {outside0:,}원뿐입니다. 토스 앱에서 이 계좌로 {short:,}원 이상 "
+                           f"입금한 뒤 다시 요청하세요.")
+            if short > 0:
+                if self.paper_deposit is None:
+                    raise fail("가상 계좌에 입금할 수 없습니다(트레이더 재시작 필요).")
+                self.paper_deposit(short)
+                self.ledger.quarantine_deposit(short, "페이퍼 가상 입금 (대시보드 운용 자금 늘리기)")
+                broker_cash += short
+            # 운용 자금은 실제 계좌 현금 + 보유를 넘을 수 없다: 편입 뒤의 전략 현금을 계좌 현금이 전부 뒷받침해야 한다
+            need = cash0 + req.amount - reservation
+            if broker_cash < need - self.reconciler._shortfall_tolerance(reservation):
+                raise fail(f"계좌 현금({broker_cash:,}원)이 편입 뒤 전략 현금({need:,}원)보다 적습니다.")
+            with self.ledger.tx():  # 불변식이 깨지면 변경까지 되돌린다
+                capital.apply_change(self.ledger, "in", req.amount,
+                                     "대시보드 운용 자금 늘리기" + (" (페이퍼 가상 입금)" if short > 0 else ""), **common)
+                self.ledger.check_invariant()
+        else:
+            free = cash0 - reservation
+            if req.amount > free:
+                held = " 나머지는 주식으로 보유 중이며 자동으로 팔지 않습니다. 먼저 매도한 뒤 다시 요청하세요." \
+                    if self.ledger.positions() else ""
+                raise fail(f"줄일 수 있는 현금이 {max(free, 0):,}원뿐입니다 (전략 현금 {cash0:,}원"
+                           + (f" − 미체결 매수 예약 {reservation:,}원" if reservation else "") + f").{held}")
+            equity = self.ledger.conn.execute("SELECT equity FROM daily_risk ORDER BY date DESC LIMIT 1").fetchone()
+            known = equity[0] if equity else cash0 + sum(p.cost_basis_krw for p in self.ledger.positions())
+            if known - req.amount < capital.MIN_REMAINING_EQUITY_KRW:
+                raise fail(f"운용 자금을 0원으로 만들 수는 없습니다. {capital.MIN_REMAINING_EQUITY_KRW:,}원 이상은 "
+                           f"남겨 주세요(전부 멈추려면 긴급정지를 쓰세요).")
+            with self.ledger.tx():
+                capital.apply_change(self.ledger, "out", req.amount, "대시보드 운용 자금 줄이기",
+                                     reserved_krw=reservation, **common)
+                self.ledger.check_invariant()
+        word = "늘렸습니다" if req.kind == "in" else "줄였습니다"
+        return (f"운용 자금을 {req.amount:,}원 {word}: 운용 원금 {base0:,} → {self.ledger.capital_base():,}원, "
+                f"전략 현금 {cash0:,} → {self.ledger.strategy_cash():,}원, "
+                f"운용하지 않는 돈 {self.ledger.excluded_external_cash_krw():,}원")
+
+    def _warn_events_file(self, now: datetime) -> None:
+        """이벤트 일정 파일이 만료됐거나 곧 만료되면 하루 한 번 알린다(만료되면 신규 매수가 막힌다)."""
+        from toss_trader.insights.events import events_file_status
+
+        today = now.date().isoformat()
+        if self.ledger.get_state("events_warned_on") == today:
+            return
+        st = events_file_status(self.config_dir / "events.toml", now.date(),
+                                max_age_days=self.cfg.strategy.veto.events_file_max_age_days)
+        if st.level == "ok":
+            return
+        self.ledger.set_state("events_warned_on", today)
+        self.notifier.warn("EVENTS_FILE_EXPIRING" if st.level == "expiring" else "EVENTS_FILE_EXPIRED", st.message)
+
     async def _auto_halts(self) -> None:
         today = self.now().date()
         quote = await self.gw.quote(self.symbol)
@@ -528,7 +640,9 @@ def restore_paper_state(paper: Any, executor: Executor) -> int:
     이미 체결된 부분은 원장에 남아 있으므로 그대로다.
     """
     ledger = executor.ledger
-    paper.restore(ledger.strategy_cash(), {p.symbol: p.qty for p in ledger.positions()})
+    # 가상 계좌 현금 = 전략 현금 + 운용하지 않는 돈(줄여 둔 돈). 실계좌처럼 그 돈도 계좌 안에 있다.
+    paper.restore(ledger.strategy_cash() + ledger.excluded_external_cash_krw(),
+                  {p.symbol: p.qty for p in ledger.positions()})
     stale = executor.intents_in(OPEN_STATES)
     for row in stale:
         executor.set_state(row["intent_id"], IntentState.CANCELED,
@@ -663,6 +777,7 @@ async def run_service(config: Config, config_dir: Path, mode_arg: str | None) ->
         app = TraderApp(config, ledger, gw, port, account, mode=mode, config_dir=config_dir,
                         port_kind="paper" if paper is not None else "live")
         if paper is not None:
+            app.paper_deposit = paper.deposit
             restore_paper_state(paper, app.executor)
             paper.listeners.append(lambda o: asyncio.get_running_loop().create_task(app.executor.on_order_update(o)))
         await app.startup()

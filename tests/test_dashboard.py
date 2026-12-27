@@ -195,3 +195,167 @@ def test_sell_now_and_resume_actions(server):
     assert json.loads(req(srv, "GET", "/api/snapshot")[1])["buy_paused"] is True
     assert req(srv, "POST", "/api/action/resume_buys", {}, h)[0] == 200
     assert json.loads(req(srv, "GET", "/api/snapshot")[1])["buy_paused"] is False
+
+
+# ---------------------------------------------------------------- 이벤트 일정 만료 경고
+
+
+def _events_file(base, updated):
+    (base / "config" / "events.toml").write_text(f"updated = {updated}\n", encoding="utf-8")
+
+
+def test_snapshot_warns_before_events_file_expires(demo):
+    config, base = demo
+    ledger = Ledger.open(config.app.paths.db_path)
+    fresh = snapshot(config, ledger, NOW, base / "config")["events"]["file"]  # 예시 데이터: 5일 전 갱신
+    assert fresh["level"] == "ok" and fresh["days_left"] == 40
+
+    _events_file(base, "2026-09-30")  # 45일 → 2026-11-14까지. 오늘(11/3)은 11일 전
+    ev = snapshot(config, ledger, NOW, base / "config")["events"]
+    assert ev["file"]["level"] == "expiring" and ev["file"]["days_left"] == 11 and ev["file"]["expires_on"] == "2026-11-14"
+    assert "11일 뒤(2026-11-14) 만료" in ev["file"]["message"] and ev["blocked"] is False  # 아직 매수는 막히지 않음
+
+    _events_file(base, "2026-09-01")  # 이미 만료
+    ev = snapshot(config, ledger, NOW, base / "config")["events"]
+    assert ev["blocked"] is None and ev["stale"] is True
+    assert ev["file"]["level"] == "expired" and "이벤트 일정 파일이 오래돼 신규 매수가 막혀 있습니다" in ev["file"]["message"]
+
+    (base / "config" / "events.toml").unlink()
+    ev = snapshot(config, ledger, NOW, base / "config")["events"]
+    assert ev["file"]["level"] == "invalid" and ev["blocked"] is None
+
+
+def test_page_shows_events_warning_and_capital_card(server):
+    srv, _, _ = server
+    html = req(srv, "GET", "/")[1]
+    for needle in ("이벤트 일정 파일이 오래돼 신규 매수가 막혀 있습니다", "만료됩니다", 'id="cap-dialog"', "운용 자금 늘리기",
+                   "변경 확정", 'data-keep'):
+        assert needle in html, needle
+    assert "confirm(" not in html.split("// ---------- 운용 자금")[1].split("// ---------- 갱신")[0]  # 화면 안 대화상자만 쓴다
+
+
+# ---------------------------------------------------------------- 다시 켜기: 포트 응답으로 판단, 두 번 뜨지 않음
+
+
+def test_ping_and_probe(server):
+    from toss_trader.dashboard.server import probe
+
+    srv, _, _ = server
+    port = srv.server_address[1]
+    assert srv.server_address[0] == "127.0.0.1"  # 이 PC에서만
+    status, body = req(srv, "GET", "/api/ping")
+    assert status == 200 and json.loads(body) == {"ok": True, "app": "toss-trader-dashboard"}
+    assert probe(port) == "ours"
+    assert probe(_free_port()) == "none"
+
+
+def test_probe_detects_other_program_on_port():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from toss_trader.dashboard.server import ensure_running, probe
+
+    class Other(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"hello")
+
+        def log_message(self, *a):
+            return
+
+    other = HTTPServer(("127.0.0.1", 0), Other)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    try:
+        port = other.server_address[1]
+        assert probe(port) == "other"
+        spawned, opened = [], []
+        code, msg = ensure_running(port, spawn=lambda *a: spawned.append(a), opener=opened.append)
+        assert code == 1 and "다른 프로그램" in msg and not spawned and not opened
+    finally:
+        other.shutdown()
+        other.server_close()
+
+
+def test_serve_does_not_start_twice(server, monkeypatch, capsys):
+    """이미 떠 있으면(포트 응답) 새 서버를 만들지 않고 끝낸다 — 예약 작업이 1분마다 깨워도 하나만 돈다."""
+    import toss_trader.dashboard.server as mod
+
+    srv, _, config = server
+    monkeypatch.setattr(mod, "build_server", lambda *a, **k: pytest.fail("두 번째 서버를 만들려 했다"))
+    opened = []
+    monkeypatch.setattr("webbrowser.open", opened.append)
+    assert mod.serve(config, port=srv.server_address[1], open_browser=False) == 0
+    assert "이미 켜져 있습니다" in capsys.readouterr().out and not opened
+    assert mod.serve(config, port=srv.server_address[1], open_browser=True) == 0
+    assert opened == [f"http://127.0.0.1:{srv.server_address[1]}"]
+
+
+def test_ensure_running_opens_browser_only_when_already_up(server):
+    from toss_trader.dashboard.server import ensure_running
+
+    srv, _, _ = server
+    port = srv.server_address[1]
+    spawned, opened = [], []
+    code, msg = ensure_running(port, spawn=lambda *a: spawned.append(a), opener=opened.append)
+    assert code == 0 and "이미 켜져 있습니다" in msg
+    assert not spawned and opened == [f"http://127.0.0.1:{port}"]
+
+
+def test_ensure_running_starts_server_then_opens_browser(demo):
+    from toss_trader.dashboard.server import ensure_running, probe
+
+    config, base = demo
+    port = _free_port()
+    started, opened = [], []
+
+    def spawn(p, config_dir):  # 실제로는 창 없는 별도 프로세스. 여기서는 스레드로 같은 서버를 띄운다
+        srv, _ = build_server(config, port=p, config_dir=config_dir)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        started.append(srv)
+
+    try:
+        code, msg = ensure_running(port, base / "config", spawn=spawn, opener=opened.append, sleep=lambda s: None)
+        assert code == 0 and "새로 켰습니다" in msg and len(started) == 1
+        assert opened == [f"http://127.0.0.1:{port}"] and probe(port) == "ours"
+        # 한 번 더 눌러도 새로 띄우지 않는다
+        assert ensure_running(port, base / "config", spawn=spawn, opener=opened.append)[0] == 0 and len(started) == 1
+    finally:
+        for s in started:
+            s.shutdown()
+            s.server_close()
+
+
+def test_ensure_running_reports_when_server_never_comes_up():
+    from toss_trader.dashboard.server import ensure_running
+
+    opened = []
+    code, msg = ensure_running(_free_port(), spawn=lambda *a: None, opener=opened.append, wait_sec=1, sleep=lambda s: None)
+    assert code == 1 and "뜨지 않았습니다" in msg and not opened
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="프로세스 정리에 pgrep을 쓴다")
+def test_background_process_survives_and_serves(demo, tmp_path):
+    """바로가기가 쓰는 실제 경로: 창 없는 별도 프로세스로 띄우고, 띄운 쪽이 끝나도 서버는 계속 돈다."""
+    import os
+    import signal
+    import subprocess
+
+    from toss_trader.dashboard.server import ensure_running, probe
+
+    config, base = demo
+    port = _free_port()
+    env_dir = base  # 설정 파일이 없으면 기본값. base_dir는 현재 폴더 기준이라 임시 폴더에서 실행한다
+    code = ("import sys; from pathlib import Path; from toss_trader.dashboard.server import ensure_running; "
+            f"print(ensure_running({port}, Path('config'), open_browser=False))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=env_dir, capture_output=True, text=True, timeout=60)
+    try:
+        assert "새로 켰습니다" in out.stdout, out.stdout + out.stderr
+        assert probe(port) == "ours"  # 띄운 프로세스는 이미 끝났는데 서버는 살아 있다
+        again = subprocess.run([sys.executable, "-c", code], cwd=env_dir, capture_output=True, text=True, timeout=60)
+        assert "이미 켜져 있습니다" in again.stdout
+    finally:
+        pids = subprocess.run(["pgrep", "-f", f"toss_trader.control --config-dir config dashboard --port {port}"],
+                              capture_output=True, text=True).stdout.split()
+        for pid in pids:
+            os.kill(int(pid), signal.SIGTERM)
+    assert len(pids) == 1  # 두 번 눌러도 서버는 하나

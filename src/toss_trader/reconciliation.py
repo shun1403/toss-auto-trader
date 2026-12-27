@@ -9,6 +9,9 @@
 - 수동 매매·원장에 없는 주문/보유 → HALT_BUY
 - 현금 초과(> 기대 + 1,000원) → 차액을 QUARANTINED_DEPOSIT으로 격리(예산에 넣지 않음)
 - 현금 부족 → HALT_ALL (수동 매매·모르는 주문이 함께 있으면 현금 비교는 건너뛰고 HALT_BUY만)
+  - 예외: 부족액이 '운용하지 않는 돈'(격리·제외한 입금, 운용 자금에서 빼 둔 돈) 잔액 이내이고 최근 주문 활동이 없으면,
+    그 돈을 사용자가 계좌 밖으로 빼낸 것으로 보고 EXTERNAL_OUT으로 기록한 뒤 통과시킨다(경고 알림). 전략 현금은 여전히
+    계좌 현금이 전부 뒷받침한다. 잔액을 1원이라도 넘으면 전략 돈이 빈 것이므로 그대로 HALT_ALL이다.
 """
 
 from __future__ import annotations
@@ -76,6 +79,7 @@ class ReconResult:
     diffs: list[dict[str, Any]] = field(default_factory=list)
     actions: list[str] = field(default_factory=list)
     quarantined_krw: int = 0
+    external_out_krw: int = 0
 
 
 class Reconciler:
@@ -174,10 +178,22 @@ class Reconciler:
                 self.ledger.add_alert("WARN", "QUARANTINED_DEPOSIT",
                                       f"{d['diff']:,}원 격리 — toss-trader classify {qid} dividend|ignore")
             elif d["kind"] == "CASH_SHORTFALL" and not structural:  # 수동 주문·보유가 있으면 현금 비교는 무의미
-                result.actions.append("HALT_ALL")
-                await self._halt(HaltState.HALT_ALL, f"현금 부족: 브로커 {d['broker']:,} < 기대 {d['expected']:,}")
-        # 격리만 한 경우는 대사 성공으로 본다(예산은 그대로)
-        result.ok = all(a.startswith("QUARANTINE") for a in result.actions)
+                missing = -d["diff"]
+                if 0 < missing <= self.ledger.excluded_external_cash_krw() and not self._recent_order_activity():
+                    # 모자란 만큼이 전부 '운용하지 않는 돈'이다 → 사용자가 그 돈을 계좌 밖으로 빼낸 것. 전략 현금은 그대로 있다.
+                    oid = self.ledger.record_external_out(
+                        missing, f"대사: 운용하지 않는 돈이 계좌 밖으로 나감 (브로커 {d['broker']:,} / 기대 {d['expected']:,})")
+                    result.external_out_krw += missing
+                    result.actions.append(f"EXTERNAL_OUT#{oid}")
+                    self.ledger.add_alert(
+                        "WARN", "OUTSIDE_CASH_LEFT",
+                        f"운용하지 않는 돈 {missing:,}원이 계좌에서 빠져나갔습니다(운용 자금은 그대로). "
+                        f"남은 운용하지 않는 돈 {self.ledger.excluded_external_cash_krw():,}원")
+                else:
+                    result.actions.append("HALT_ALL")
+                    await self._halt(HaltState.HALT_ALL, f"현금 부족: 브로커 {d['broker']:,} < 기대 {d['expected']:,}")
+        # 격리·계좌 밖으로 나간 돈 기록만 한 경우는 대사 성공으로 본다(예산은 그대로)
+        result.ok = all(a.startswith(("QUARANTINE", "EXTERNAL_OUT")) for a in result.actions)
         return result
 
     async def _halt(self, state: HaltState, reason: str) -> None:

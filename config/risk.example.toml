@@ -1,7 +1,7 @@
 # 위험 한도 (계획서 7.2). config/risk.toml로 복사해서 사용한다.
 # 한도는 이 파일 수정 + 재시작으로만 바꾼다. 손실 만회를 위한 한도 상향 금지.
 
-initial_capital_krw = 100000          # 변경 불가 (원장 최초 이벤트와 일치해야 함)
+initial_capital_krw = 100000          # 최초 배정금. 여기서는 바꾸지 않는다(원장 최초 이벤트와 일치해야 함). 늘리기·줄이기는 대시보드 '운용 자금' 카드
 cash_reserve_krw = 20000
 max_symbols_held = 1
 daily_realized_loss_limit_krw = 2000  # 위반 시 HALT_BUY_TODAY

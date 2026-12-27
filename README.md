@@ -1,6 +1,7 @@
 # toss-auto-trader
 
-토스증권 Open API로 **최초 배정금 100,000원과 그 안에서 생긴 수익만** 운용하는 근거 기반 자동매매 시스템입니다.
+토스증권 Open API로 **사용자가 명시적으로 편입한 돈(최초 배정금 100,000원 + 나중에 대시보드에서 늘린 금액)과 그 수익만** 운용하는 근거 기반 자동매매 시스템입니다.
+계좌에 돈이 더 들어와도 스스로 쓰지 않습니다. 격리해 두고, 사용자가 대시보드에서 편입해야만 운용 자금이 됩니다.
 
 - 대상: 국내 주식형 ETF 1종목 (기본 TIGER 코리아밸류업 496080), 정수 주, 지정가
 - 판단: 추세(필수) + 시장 흐름 + Timestral 예측 + 뉴스·이벤트 거부권 → 매일 근거 카드로 기록
@@ -23,7 +24,7 @@
 | 토스증권 Open API 키 | 토스증권 WTS → 설정 → Open API | Client ID / Secret |
 | Claude API 키 | [Anthropic Console](https://console.anthropic.com) → Billing 충전 → API Keys | 뉴스 위험 분류용, 한 달 수백 원 수준 |
 | (선택) 네이버 검색 API 키 | [네이버 개발자센터](https://developers.naver.com) → 애플리케이션 등록 → 검색 | 없으면 키가 필요 없는 구글 뉴스 RSS로 자동 수집 |
-| 자동매매 전용 계좌 | 토스증권 | 100,000원만 입금, 미수·신용 끄기 |
+| 자동매매 전용 계좌 | 토스증권 | 처음에는 100,000원만 입금, 미수·신용 끄기. 금액은 나중에 대시보드에서 늘리거나 줄일 수 있음 |
 
 키가 아직 없어도 설치는 할 수 있습니다. 설치 중 키 입력 단계에서 Enter로 건너뛰고, 키를 받은 뒤 `setup.bat`을 다시 실행하면 됩니다.
 
@@ -60,20 +61,33 @@ ZIP으로 받은 경우에는 새 ZIP을 풀고 `setup.bat`을 다시 실행하�
 
 ## 대시보드
 
-`http://127.0.0.1:8765` — 로그온하면 자동으로 켜집니다(바탕화면 바로가기 또는 `dashboard.bat`).
+`http://127.0.0.1:8765` — 로그온하면 자동으로 켜지고, **꺼지거나 죽어도 1분 안에 스스로 다시 켜집니다.**
 보안을 위해 **이 PC에서만** 열리고, 버튼 동작에는 서버가 시작할 때 만든 보안 토큰이 필요합니다.
+
+**대시보드 열기:** 바탕화면 **"자동매매 대시보드"** 바로가기(또는 `C:\toss-trader\dashboard.bat`)를 실행합니다.
+서버가 켜져 있으면 브라우저만 열고, 꺼져 있으면 창 없이 켠 뒤 브라우저를 엽니다. 검은 창이 남지 않고, 브라우저를 닫아도 서버는 계속 돕니다.
+이미 설치한 PC는 `update.bat`을 한 번 실행하면 적용됩니다(재설치 필요 없음. 자세한 내용은 [docs/OPERATIONS.md](docs/OPERATIONS.md) 2-1절).
 
 | 영역 | 보여 주는 것 |
 |---|---|
 | 상단 상태 칩 | 정상 / 매수 중지 / 전체 중지 · 모드 · 실주문 가능 여부 · 트레이더 실행 여부 · **긴급정지** 버튼 |
 | 승인 요청 배너 | 승인 모드에서 판단이 나오면 주문 내용과 승인 마감(10분)까지 남은 시간 · **승인 / 거절** |
-| 평가 자산 | 현금 + 보유 평가, 최초 배정금 대비 손익(상승 빨강 ▲ / 하락 파랑 ▼), 자산 추이 그래프(표로 보기 지원) |
+| 평가 자산 | 현금 + 보유 평가, 운용 원금 대비 손익(상승 빨강 ▲ / 하락 파랑 ▼), 자산 추이 그래프(표로 보기 지원) |
 | 한도 미터 | 오늘 확정손익(한도 2,000원), 최고점 대비 낙폭(한도 5,000원) |
 | 오늘의 근거 카드 | 추세·시장 흐름·Timestral·뉴스·이벤트·종목 상태별 통과/실패와 판단 사유 |
 | 분석 작업·대사 | 뉴스·시장 지표·예측 결과의 최신 여부, 최근 대사 결과 |
 | 주문·체결·알림 | 최근 주문 상태, 체결 내역, 경고·오류 |
 | 운영 모드 | 관찰 / 페이퍼 / 승인 전환(자동은 설정 파일로만) |
+| 운용 자금 | 운용 원금 · 지금 운용 자금 · 운용하지 않는 돈, **늘리기 / 줄이기**(금액 입력 → 변경 전후 미리 보기 → 확정), 변경 이력 |
 | 격리된 입금 | 분배금으로 편입 / 제외 |
+| 경고 배너 | 이벤트 일정 파일 만료 14일 전부터 경고, 만료돼 매수가 막히면 그 이유 |
+
+### 운용 자금 늘리기·줄이기
+
+- **늘리기:** 토스 앱으로 이 계좌에 먼저 입금한 뒤 '운용 자금' 카드의 **늘리기**를 누릅니다. 계좌에 실제로 있는 돈(격리된 입금, 전에 줄여 둔 돈)만 넣을 수 있고 숫자만 올릴 수는 없습니다. 관찰·페이퍼 모드는 계좌가 가상이라 입력한 금액을 가상 입금으로 기록합니다.
+- **줄이기:** 전략 현금 일부를 '운용하지 않는 돈'으로 돌립니다. 현금이 모자라면(주식으로 들어가 있으면) 거부하고 이유를 보여 주며, 줄이려고 주식을 팔지 않습니다. 돌린 돈은 계좌에 그대로 있고, 토스 앱에서 빼 가도 됩니다.
+- 바꾼 금액은 수익·손실·낙폭으로 세지 않습니다. 손익은 **운용 원금**(최초 배정금 + 늘린 금액 − 줄인 금액) 대비로 계산하고, 낙폭 한도의 기준인 최고점도 같이 옮깁니다.
+- 변경은 트레이더가 계좌와 원장을 다시 맞춰 본(대사) 뒤에만 적용하고, 금액·시각·사유를 원장에 남깁니다. 트레이더가 꺼져 있으면 바꿀 수 없습니다.
 
 <p align="center">
   <img src="docs/images/dashboard-desktop-dark.png" width="68%" alt="다크 모드">
@@ -125,7 +139,7 @@ ZIP으로 받은 경우에는 새 ZIP을 풀고 `setup.bat`을 다시 실행하�
 | `forecast/forecast_job.py` | 평일 14:40 (별도 가상환경, 선택) | Timestral 5일 분포 예측 |
 | `healthcheck`·`ip_watch` | 5분마다 | 트레이더 하트비트 감시, 공인 IP 변경 감지 |
 | `backup`·`daily_report` | 평일 16:00 | SQLite 백업(14일), 일일 리포트 `reports\daily\` |
-| `notify_agent`·대시보드 | 로그온 시 | Windows 토스트 알림, 브라우저 대시보드 |
+| `notify_agent`·대시보드 | 로그온 시 (대시보드는 1분마다 확인해 꺼져 있으면 다시 켬) | Windows 토스트 알림, 브라우저 대시보드 |
 | `telegram_bot` | 부팅 시 (선택) | 외출 중 알림·명령·승인 |
 
 트레이더는 분석 작업 결과(`state\insights\*.json`)를 읽기만 합니다. 분석 작업이 실패하거나 늦으면 해당 근거를 "실패"로 보고 사지 않습니다.
@@ -134,7 +148,8 @@ ZIP으로 받은 경우에는 새 ZIP을 풀고 `setup.bat`을 다시 실행하�
 
 ```text
 toss-trader status                 # 모드, 중지 상태, 전략 현금, 보유, 미체결, 오늘 손익, 근거 카드
-toss-trader dashboard              # 브라우저 대시보드
+toss-trader dashboard              # 브라우저 대시보드 (이 창에서 실행. 이미 켜져 있으면 브라우저만 엶)
+toss-trader dashboard --ensure     # 대시보드 열기: 꺼져 있으면 창 없이 켠 뒤 브라우저를 엶 (바로가기·dashboard.bat이 쓰는 명령)
 toss-trader stop                   # 긴급정지: 킬 스위치 + 미체결 전부 취소 (트레이더가 꺼져 있어도 동작)
 toss-trader resume --confirm       # 중지 해제
 toss-trader mode observe|paper|approve
@@ -178,7 +193,7 @@ src/toss_trader/
   risk.py                     독립 위험 게이트 (ApprovedOrder 발급 유일 지점)
   execution.py approval.py    주문 상태 머신·승인
   paper_broker.py live_broker.py broker.py auth.py ws_client.py market_data.py
-  ledger.py reconciliation.py kill_switch.py control.py notifier.py notify_agent.py telegram_bot.py
+  ledger.py reconciliation.py capital.py kill_switch.py control.py notifier.py notify_agent.py telegram_bot.py
   backtest.py config.py logsetup.py money.py models.py runtime.py checks.py
 forecast/    Timestral 전용(별도 가상환경): forecast_job.py, rolling.py
 scripts/     setup.ps1, update.ps1, install_windows.ps1, fetch_spec.py, backfill.py, backtest.py,

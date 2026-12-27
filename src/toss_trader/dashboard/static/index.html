@@ -211,6 +211,35 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
 .hold-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 .hold + .hold { border-top: 1px solid rgba(127,127,127,.2); margin-top: 16px; padding-top: 16px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.banner.warn { background: color-mix(in srgb, var(--warning) 12%, var(--surface)); border-color: color-mix(in srgb, var(--warning) 55%, transparent); }
+/* 운용 자금 */
+.cap-figures { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.cap-figures span { display: block; color: var(--muted); font-size: 12px; }
+.cap-figures b { font-size: 17px; font-weight: 600; }
+.cap-result { margin-top: 12px; padding: 9px 12px; border-radius: 8px; font-size: 13px; background: var(--surface-2); color: var(--ink-2); overflow-wrap: anywhere; }
+.cap-result.bad { background: color-mix(in srgb, var(--critical) 9%, var(--surface)); color: var(--ink); }
+.cap-result.busy { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); color: var(--ink); }
+@media (max-width: 640px) { .cap-figures { grid-template-columns: 1fr 1fr; } }
+dialog {
+  border: 1px solid var(--border); border-radius: 14px; padding: 0; background: var(--surface); color: var(--ink);
+  width: min(460px, calc(100vw - 32px)); box-shadow: 0 12px 40px rgba(0, 0, 0, .25);
+}
+dialog::backdrop { background: rgba(0, 0, 0, .45); }
+.dlg { padding: 20px 22px; display: grid; gap: 14px; }
+.dlg h3 { margin: 0; font-size: 17px; }
+.dlg p { margin: 0; color: var(--ink-2); font-size: 13px; }
+.dlg label { font-size: 13px; font-weight: 600; display: block; margin-bottom: 6px; }
+.dlg-input { display: flex; gap: 8px; }
+.dlg-input input {
+  flex: 1; min-width: 0; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--axis); background: var(--page);
+  font-size: 18px; font-variant-numeric: tabular-nums; text-align: right;
+}
+.dlg-hint { font-size: 12.5px; min-height: 18px; color: var(--ink-2); margin-top: 6px; }
+.dlg-hint.bad { color: var(--critical); font-weight: 600; }
+.dlg-preview th, .dlg-preview td { padding: 6px 8px 6px 0; }
+.dlg-preview td.after { font-weight: 700; }
+.dlg-confirm { color: var(--ink) !important; font-size: 14px !important; font-weight: 600; }
+.dlg-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -316,11 +345,54 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     <div class="note" id="profile-note"></div>
   </section>
 
+  <section class="card span-6" aria-labelledby="h-cap">
+    <h2 id="h-cap">운용 자금 <span class="sub" id="cap-sub"></span></h2>
+    <div class="cap-figures">
+      <div><span>운용 원금 (넣은 돈)</span><b class="num" id="cap-principal">-</b></div>
+      <div><span>지금 운용 자금 (평가)</span><b class="num" id="cap-equity">-</b></div>
+      <div><span>운용하지 않는 돈</span><b class="num" id="cap-outside">-</b></div>
+    </div>
+    <div class="hold-actions">
+      <button class="btn primary" id="cap-in" type="button">늘리기</button>
+      <button class="btn" id="cap-out" type="button">줄이기</button>
+    </div>
+    <div class="cap-result" id="cap-result" role="status" aria-live="polite" hidden></div>
+    <div class="rows" id="cap-history" style="margin-top:8px"></div>
+    <div class="note" id="cap-note"></div>
+  </section>
+
   <section class="card span-6" aria-labelledby="h-q">
     <h2 id="h-q">격리된 입금</h2>
     <div class="rows" id="quarantine"></div>
+    <div class="note">계좌에 새로 들어온 돈은 여기 격리되고, 분류하기 전에는 쓰지 않습니다. 운용 자금으로 넣으려면 '운용 자금' 카드의 늘리기를 쓰세요(원금으로 셉니다). '분배금으로 편입'은 ETF 분배금일 때만 누르세요(수익으로 셉니다).</div>
   </section>
 </main>
+
+<dialog id="cap-dialog" aria-labelledby="cap-title">
+  <div class="dlg">
+    <h3 id="cap-title">운용 자금 늘리기</h3>
+    <p id="cap-desc"></p>
+    <div id="cap-step1">
+      <label for="cap-amount">금액 (원)</label>
+      <div class="dlg-input">
+        <input id="cap-amount" type="text" inputmode="numeric" autocomplete="off" placeholder="예: 50,000" aria-describedby="cap-hint">
+        <button class="btn ghost" type="button" id="cap-max">최대</button>
+      </div>
+      <div class="dlg-hint" id="cap-hint" aria-live="polite"></div>
+    </div>
+    <p class="dlg-confirm" id="cap-confirm" hidden></p>
+    <table class="dlg-preview">
+      <thead><tr><th>항목</th><th class="r">지금</th><th class="r">변경 뒤</th></tr></thead>
+      <tbody id="cap-preview"></tbody>
+    </table>
+    <div class="dlg-actions">
+      <button class="btn ghost" type="button" id="cap-cancel">취소</button>
+      <button class="btn" type="button" id="cap-back" hidden>뒤로</button>
+      <button class="btn primary" type="button" id="cap-next">다음</button>
+      <button class="btn primary" type="button" id="cap-submit" hidden>변경 확정</button>
+    </div>
+  </div>
+</dialog>
 <footer id="footer">불러오는 중…</footer>
 <div class="toast" id="toast" role="status" aria-live="assertive"></div>
 
@@ -385,9 +457,9 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
   // ---------- 렌더 ----------
   function render(s) {
     state = s;
-    $("symbol").textContent = `${s.symbol} · 최초 배정금 ${won(s.money.initial)}원`;
+    $("symbol").textContent = `${s.symbol} · 운용 원금 ${won(s.money.principal)}원`;
     renderChips(s); renderBanners(s); renderNow(s); renderMoney(s); renderHoldings(s); drawChart(s); renderDossier(s);
-    renderInsights(s); renderOrders(s); renderAlerts(s); renderMode(s); renderProfiles(s); renderQuarantine(s); renderEvents(s);
+    renderInsights(s); renderOrders(s); renderAlerts(s); renderMode(s); renderProfiles(s); renderQuarantine(s); renderEvents(s); renderCapital(s);
     $("footer").textContent = `마지막 갱신 ${new Date().toLocaleTimeString("ko-KR")} · 5초마다 자동 갱신 · 이 화면은 이 PC에서만 열립니다`;
   }
 
@@ -412,7 +484,21 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
   }
 
   function renderBanners(s) {
-    const box = $("banners"); box.replaceChildren();
+    const box = $("banners");
+    // 5초마다 다시 그려도 재개 입력창에 치던 글자와 커서가 지워지지 않게 옮겨 담는다
+    const prev = box.querySelector("input[data-keep]");
+    const keep = prev ? { v: prev.value, f: document.activeElement === prev, a: prev.selectionStart, b: prev.selectionEnd } : null;
+    box.replaceChildren();
+    const f = s.events.file;
+    if (f && (f.level === "expired" || f.level === "invalid")) {
+      box.append(el("div", { class: "banner halt", role: "alert" }, el("div", { class: "grow" },
+        el("div", { class: "title", text: "이벤트 일정 파일이 오래돼 신규 매수가 막혀 있습니다" }),
+        el("div", { class: "desc", text: f.message + " update.bat을 실행하면 저장소의 최신 일정으로 바뀝니다." }))));
+    } else if (f && f.level === "expiring") {
+      box.append(el("div", { class: "banner warn", role: "status" }, el("div", { class: "grow" },
+        el("div", { class: "title", text: `이벤트 일정 파일이 ${f.days_left === 0 ? "오늘" : f.days_left + "일 뒤"} 만료됩니다` }),
+        el("div", { class: "desc", text: f.message + " update.bat을 실행하면 저장소의 최신 일정으로 바뀝니다." }))));
+    }
     for (const p of s.pending_approvals) {
       const cd = el("span", { class: "countdown", "data-deadline": p.deadline });
       box.append(el("div", { class: "banner approval", role: "region", "aria-label": "승인 요청" },
@@ -424,13 +510,15 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
         Object.assign(el("button", { class: "btn", type: "button", text: "거절" }), { onclick: () => act("reject", { id: p.id }) })));
     }
     if (s.kill_active || s.halt_state !== "NONE") {
-      const input = el("input", { type: "text", placeholder: "RESUME", "aria-label": "재개 확인 문구", autocomplete: "off" });
+      const input = el("input", { type: "text", placeholder: "RESUME", "aria-label": "재개 확인 문구", autocomplete: "off", "data-keep": "resume" });
+      if (keep) input.value = keep.v;
       box.append(el("div", { class: "banner halt", role: "alert" },
         el("div", { class: "grow" },
           el("div", { class: "title", text: s.kill_active ? "긴급정지 상태입니다" : "자동 중지 상태입니다" }),
           el("div", { class: "desc", text: (s.halt_reason || "") + " — 원인을 해결한 뒤 RESUME을 입력하고 재개하세요" })),
         input,
         Object.assign(el("button", { class: "btn", type: "button", text: "재개" }), { onclick: () => act("resume", { confirm: input.value.trim() }) })));
+      if (keep && keep.f) { input.focus(); try { input.setSelectionRange(keep.a, keep.b); } catch (e) {} }
     }
     tickCountdowns();
   }
@@ -450,6 +538,8 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     if (s.halt_state === "HALT_BUY_TODAY") return ["warning", "오늘은 매수 중지입니다", s.halt_reason + " — 내일 자동으로 풀립니다."];
     if (s.buy_paused) return ["warning", "매수 일시정지 중입니다", "지금 매도 때 매수를 멈춰 두었습니다. 보유 종목 카드의 '매수 다시 시작'으로 풉니다."];
     if (s.mode === "observe") return ["warning", "관찰 모드: 판단만 하고 주문은 하지 않습니다", "아래 '운영 모드'에서 페이퍼로 바꾸면 가상 돈으로 사고팝니다."];
+    if (s.events.file && (s.events.file.level === "expired" || s.events.file.level === "invalid"))
+      return ["serious", "이벤트 일정 파일이 오래돼 새로 사지 않습니다", s.events.file.message + " (보유 종목의 매도는 그대로 동작합니다)"];
     if (s.pending_approvals.length) return ["info", "승인을 기다리는 주문이 있습니다", "위 파란 배너에서 승인하거나 거절하세요."];
     if (s.open_orders.length) return ["info", "주문이 체결되기를 기다리는 중입니다", "다음 판단 때까지 체결되지 않으면 취소하고 새 가격으로 다시 판단합니다."];
     if (!d || !d.is_today) return ["muted", "오늘은 아직 판단 전입니다", `장중 ${s.schedule.first}~${s.schedule.last}에 판단합니다.`];
@@ -492,9 +582,10 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
   function renderMoney(s) {
     const m = s.money;
     $("hero-value").replaceChildren(won(m.equity), el("small", { text: "원" }));
-    const d = m.equity - m.initial; const pct = (d / m.initial) * 100;
+    // 손익은 운용 원금(최초 배정금 + 편입 − 제외) 대비다. 배정금을 바꾼 금액은 손익이 아니다.
+    const d = m.pnl; const pct = m.principal > 0 ? (d / m.principal) * 100 : 0;
     const delta = $("hero-delta"); delta.className = "delta num " + dirClass(d);
-    delta.textContent = `${signed(d)}원 (${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}%) · 최초 배정금 대비`;
+    delta.textContent = `${signed(d)}원 (${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}%) · 운용 원금 ${won(m.principal)}원 대비`;
     $("hero-sub").textContent = /^\d{4}-/.test(m.equity_basis) ? `${m.equity_basis.slice(5).replace("-", "/")} 기준 · 현금 + 보유 평가` : m.equity_basis;
     $("cash").textContent = won(m.strategy_cash) + "원";
     $("cost").textContent = won(s.positions.reduce((a, p) => a + p.cost_basis, 0)) + "원";
@@ -551,23 +642,24 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
 
   function renderEvents(s) {
     const e = s.events;
-    if (e.blocked === null) { $("event-main").textContent = "일정 파일 확인 필요"; $("event-foot").textContent = (e.reasons || []).join(" "); return; }
+    const f = e.file || {};
+    if (e.blocked === null) { $("event-main").textContent = "일정 파일 확인 필요"; $("event-foot").textContent = f.message || (e.reasons || []).join(" "); return; }
     const LABEL = { FOMC_RESULT: "FOMC 결과", BOK_RATE: "금통위", US_CPI: "미국 CPI", US_JOBS: "미국 고용", QUAD_WITCHING: "동시 만기", OPTION_EXPIRY: "옵션 만기" };
     $("event-main").textContent = e.next ? `${e.next[0].slice(5).replace("-", "/")} ${LABEL[e.next[1]] || e.next[1]}` : "예정 없음";
-    $("event-foot").textContent = e.blocked ? "오늘 신규 매수 금지: " + e.reasons.join(", ") : `오늘은 해당 없음 · 일정 갱신 ${e.updated || "-"}`;
+    $("event-foot").textContent = e.blocked ? "오늘 신규 매수 금지: " + e.reasons.join(", ") : `오늘은 해당 없음 · 일정 갱신 ${e.updated || "-"}` + (f.days_left != null ? ` · ${f.days_left}일 뒤 만료` : "");
   }
 
   // ---------- 차트 (단일 계열: 범례 없이 제목이 계열을 말함) ----------
   function drawChart(s) {
     const svg = $("chart"); const wrap = $("chart-wrap");
     const data = s.equity_series.length ? s.equity_series
-      : [{ date: s.now.slice(0, 10), equity: s.money.equity, peak: s.money.peak }];
+      : [{ date: s.now.slice(0, 10), equity: s.money.equity, peak: s.money.peak, principal: s.money.principal, pnl: s.money.pnl }];
     const W = wrap.clientWidth || 600, H = 260, P = { l: 64, r: 16, t: 12, b: 26 };
     svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.replaceChildren();
     const css = getComputedStyle(root);
     const ns = "http://www.w3.org/2000/svg";
     const mk = (tag, a) => { const n = document.createElementNS(ns, tag); for (const k in a) n.setAttribute(k, a[k]); return n; };
-    const vals = data.map((d) => d.equity).concat([s.money.initial]);
+    const vals = data.map((d) => d.equity).concat(data.map((d) => d.principal));
     let lo = Math.min(...vals), hi = Math.max(...vals);
     const pad = Math.max((hi - lo) * 0.15, 500); lo -= pad; hi += pad;
     const step = niceStep((hi - lo) / 4); lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
@@ -577,10 +669,13 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
       svg.append(mk("line", { x1: P.l, x2: W - P.r, y1: y(v), y2: y(v), stroke: css.getPropertyValue("--grid"), "stroke-width": 1 }));
       const t = mk("text", { x: P.l - 8, y: y(v) + 4, "text-anchor": "end", class: "tick" }); t.textContent = won(v); svg.append(t);
     }
-    // 기준선: 최초 배정금
-    const ry = y(s.money.initial);
-    svg.append(mk("line", { x1: P.l, x2: W - P.r, y1: ry, y2: ry, stroke: css.getPropertyValue("--axis"), "stroke-width": 1 }));
-    const rl = mk("text", { x: W - P.r, y: ry - 6, "text-anchor": "end", class: "ref-label" }); rl.textContent = `최초 배정금 ${won(s.money.initial)}`; svg.append(rl);
+    // 기준선: 운용 원금. 배정금을 늘리거나 줄인 날에 계단으로 꺾인다(그날 평가 자산이 뛴 것은 수익이 아니라 원금 변경)
+    const ry = y(data[data.length - 1].principal);
+    let ref = `M${P.l},${y(data[0].principal).toFixed(1)}`;
+    for (let i = 1; i < data.length; i++) ref += `H${x(i).toFixed(1)}V${y(data[i].principal).toFixed(1)}`;
+    ref += `H${W - P.r}`;
+    svg.append(mk("path", { d: ref, fill: "none", stroke: css.getPropertyValue("--axis"), "stroke-width": 1 }));
+    const rl = mk("text", { x: W - P.r, y: ry - 6, "text-anchor": "end", class: "ref-label" }); rl.textContent = `운용 원금 ${won(data[data.length - 1].principal)}`; svg.append(rl);
     // x축 눈금: 처음·중간·끝
     const idx = [...new Set([0, Math.floor((data.length - 1) / 2), data.length - 1])];
     for (const i of idx) {
@@ -607,6 +702,8 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
       dot.setAttribute("cx", x(cur)); dot.setAttribute("cy", y(d.equity)); dot.setAttribute("visibility", "visible");
       tip.replaceChildren(el("div", { class: "t-date", text: d.date }),
         el("div", { class: "row" }, el("span", {}, el("span", { class: "key" }), " 평가 자산"), el("b", { text: won(d.equity) + "원" })),
+        el("div", { class: "row" }, el("span", { text: "운용 원금" }), el("b", { text: won(d.principal) + "원" })),
+        el("div", { class: "row" }, el("span", { text: "원금 대비 손익" }), el("b", { text: signed(d.pnl) + "원" })),
         el("div", { class: "row" }, el("span", { text: "최고점" }), el("b", { text: won(d.peak) + "원" })),
         el("div", { class: "row" }, el("span", { text: "낙폭" }), el("b", { text: won(d.peak - d.equity) + "원" })));
       tip.style.display = "block";
@@ -623,8 +720,10 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
     hit.addEventListener("keydown", (e) => { if (e.key === "ArrowLeft") show(cur - 1); if (e.key === "ArrowRight") show(cur + 1); });
     // 표 보기
     const rows = data.slice().reverse().map((d) => el("tr", {}, el("td", { text: d.date }), el("td", { class: "r", text: won(d.equity) }),
+      el("td", { class: "r", text: won(d.principal) }), el("td", { class: "r", text: signed(d.pnl) }),
       el("td", { class: "r", text: won(d.peak) }), el("td", { class: "r", text: won(d.peak - d.equity) })));
     $("chart-table").replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, el("th", { text: "날짜" }), el("th", { class: "r", text: "평가 자산" }),
+      el("th", { class: "r", text: "운용 원금" }), el("th", { class: "r", text: "원금 대비 손익" }),
       el("th", { class: "r", text: "최고점" }), el("th", { class: "r", text: "낙폭" }))), el("tbody", {}, ...rows)));
   }
   function niceStep(raw) {
@@ -772,6 +871,117 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
       Object.assign(el("button", { class: "btn ghost", type: "button", text: "제외" }), { onclick: () => act("classify", { id: q.id, kind: "ignore" }) })));
   }
 
+  // ---------- 운용 자금 (늘리기·줄이기) ----------
+  // 대화상자는 다시 그리는 영역 밖에 있어서 5초 갱신에도 입력값과 포커스가 그대로다. 갱신 때는 미리 보기 숫자만 바꾼다.
+  const cap = { kind: "in", step: 1, awaiting: null, toasted: null };
+  const dlg = $("cap-dialog");
+  const capAmount = () => { const n = parseInt($("cap-amount").value.replace(/[^\d]/g, ""), 10); return Number.isFinite(n) ? n : null; };
+  function capLimit(c) {  // 넣을 수 있는 최대 금액(없으면 null)
+    if (cap.kind === "out") return Math.max(0, Math.min(c.strategy_cash, c.equity - c.min_remaining));
+    return c.virtual ? null : c.outside_cash;
+  }
+  function capCheck(c, amt) {  // [막는가, 안내문]
+    if (amt == null) return [true, ""];
+    if (amt < c.min) return [true, `${won(c.min)}원 이상 입력하세요.`];
+    if (amt > c.max) return [true, `한 번에 ${won(c.max)}원까지만 바꿀 수 있습니다.`];
+    if (cap.kind === "out") {
+      if (amt > c.strategy_cash) return [true, `전략 현금이 ${won(c.strategy_cash)}원뿐입니다. 나머지는 주식으로 보유 중이며, 줄이려고 자동으로 팔지는 않습니다.`];
+      if (c.equity - amt < c.min_remaining) return [true, `운용 자금을 0원으로 만들 수는 없습니다. ${won(c.min_remaining)}원 이상 남겨 주세요.`];
+      return [false, "뺀 돈은 계좌에 그대로 있고, 자동매매가 쓰지 않습니다. 미체결 매수가 있으면 그만큼은 뺄 수 없습니다."];
+    }
+    if (amt > c.outside_cash) {
+      return c.virtual
+        ? [false, `페이퍼·관찰 모드: 모자란 ${won(amt - c.outside_cash)}원은 가상 입금으로 기록합니다(실제 돈이 아닙니다).`]
+        : [false, `지금 원장에 잡힌 운용하지 않는 돈은 ${won(c.outside_cash)}원입니다. 방금 입금했다면 그대로 진행하세요. 트레이더가 계좌를 다시 확인하고, 입금이 확인되지 않으면 바꾸지 않습니다.`];
+    }
+    return [false, "계좌에 있지만 쓰지 않던 돈을 운용 자금에 넣습니다. 원금으로 세므로 수익으로 잡히지 않습니다."];
+  }
+  function capPreview() {
+    if (!state || !dlg.open) return;
+    const c = state.capital, amt = capAmount() || 0, sign = cap.kind === "in" ? 1 : -1;
+    const outsideAfter = cap.kind === "in" ? Math.max(0, c.outside_cash - amt) : c.outside_cash + amt;
+    const row = (k, a, b) => el("tr", {}, el("td", { text: k }), el("td", { class: "r", text: won(a) + "원" }), el("td", { class: "r after", text: won(b) + "원" }));
+    $("cap-preview").replaceChildren(
+      row("운용 원금", c.principal, c.principal + sign * amt),
+      row("지금 운용 자금 (평가)", c.equity, c.equity + sign * amt),
+      row("전략 현금", c.strategy_cash, c.strategy_cash + sign * amt),
+      row("운용하지 않는 돈", c.outside_cash, outsideAfter));
+    const [blocked, hint] = capCheck(c, capAmount());
+    const h = $("cap-hint"); h.textContent = hint; h.className = "dlg-hint" + (blocked && hint ? " bad" : "");
+    $("cap-next").disabled = blocked; $("cap-submit").disabled = blocked;
+    const lim = capLimit(c); $("cap-max").hidden = lim == null; $("cap-max").disabled = !lim;
+    $("cap-confirm").textContent = `운용 자금을 ${won(amt)}원 ${cap.kind === "in" ? "늘립니다" : "줄입니다"}. 아래 '변경 뒤' 금액이 맞는지 확인하세요.`;
+  }
+  function capStep(n) {
+    cap.step = n;
+    $("cap-step1").hidden = n !== 1; $("cap-confirm").hidden = n !== 2;
+    $("cap-next").hidden = n !== 1; $("cap-submit").hidden = n !== 2; $("cap-back").hidden = n !== 2;
+    capPreview();
+    (n === 1 ? $("cap-amount") : $("cap-submit")).focus();
+  }
+  function capOpen(kind) {
+    if (!state) return;
+    cap.kind = kind;
+    $("cap-title").textContent = kind === "in" ? "운용 자금 늘리기" : "운용 자금 줄이기";
+    $("cap-desc").textContent = kind === "in"
+      ? (state.capital.virtual ? "페이퍼·관찰 모드에서는 입력한 금액을 가상으로 넣습니다. 실거래에서는 토스 앱으로 이 계좌에 먼저 입금한 돈만 넣을 수 있습니다."
+                               : "토스 앱으로 이 계좌에 먼저 입금한 돈(운용하지 않는 돈)만 넣을 수 있습니다. 숫자만 올릴 수는 없습니다.")
+      : "전략 현금 중 일부를 자동매매가 쓰지 않는 돈으로 돌립니다. 현금이 모자라면 바꾸지 않으며, 주식을 대신 팔지 않습니다.";
+    $("cap-amount").value = "";
+    dlg.showModal(); capStep(1);
+  }
+  $("cap-in").addEventListener("click", () => capOpen("in"));
+  $("cap-out").addEventListener("click", () => capOpen("out"));
+  $("cap-cancel").addEventListener("click", () => dlg.close());
+  $("cap-back").addEventListener("click", () => capStep(1));
+  $("cap-next").addEventListener("click", () => { if (!$("cap-next").disabled) capStep(2); });
+  $("cap-max").addEventListener("click", () => { const lim = capLimit(state.capital); if (lim) { $("cap-amount").value = won(lim); capPreview(); } });
+  $("cap-amount").addEventListener("input", () => { const n = capAmount(); $("cap-amount").value = n == null ? "" : won(n); capPreview(); });
+  $("cap-amount").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("cap-next").click(); } });
+  $("cap-submit").addEventListener("click", async () => {
+    const amount = capAmount(); if (amount == null || $("cap-submit").disabled) return;
+    $("cap-submit").disabled = true;
+    try {
+      const r = await fetch("/api/action/capital", {
+        method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": TOKEN }, body: JSON.stringify({ kind: cap.kind, amount }),
+      });
+      const j = await r.json();
+      if (j.ok) { cap.awaiting = j.request_id; dlg.close(); toast(j.message); }
+      else { capStep(1); const h = $("cap-hint"); h.textContent = j.message || "요청 실패"; h.className = "dlg-hint bad"; }
+    } catch (e) { toast("요청 실패: 대시보드 서버가 꺼져 있는지 확인하세요"); }
+    $("cap-submit").disabled = false;
+    refresh();
+  });
+  const CAP_TYPE = { CAPITAL_IN: "늘림", CAPITAL_OUT: "줄임", EXTERNAL_OUT: "계좌 밖으로 나감" };
+  function renderCapital(s) {
+    const c = s.capital;
+    $("cap-principal").textContent = won(c.principal) + "원";
+    $("cap-equity").textContent = won(c.equity) + "원";
+    $("cap-outside").textContent = won(c.outside_cash) + "원";
+    $("cap-sub").textContent = c.principal === c.initial ? `최초 배정금 ${won(c.initial)}원 그대로`
+      : `최초 배정금 ${won(c.initial)}원 ${c.principal > c.initial ? "+" : "−"} ${won(Math.abs(c.principal - c.initial))}원`;
+    const busy = c.pending || (cap.awaiting && !(c.result && c.result.id === cap.awaiting));
+    $("cap-in").disabled = $("cap-out").disabled = busy || !c.trader_alive;
+    const box = $("cap-result");
+    if (busy && c.trader_alive) { box.hidden = false; box.className = "cap-result busy"; box.textContent = "변경 요청을 처리하는 중입니다. 트레이더가 계좌를 확인하고 있습니다…"; }
+    else if (c.result) {
+      box.hidden = false; box.className = "cap-result" + (c.result.ok ? "" : " bad");
+      box.textContent = `${c.result.ok ? "✓ 최근 변경" : "✕ 바꾸지 않음"} (${c.result.at.slice(5, 16).replace("T", " ")}): ${c.result.message}`;
+    } else box.hidden = true;
+    if (cap.awaiting && c.result && c.result.id === cap.awaiting) {
+      if (cap.toasted !== c.result.id) { cap.toasted = c.result.id; toast((c.result.ok ? "" : "바꾸지 않았습니다: ") + c.result.message); }
+      cap.awaiting = null;
+    }
+    const hist = $("cap-history"); hist.replaceChildren();
+    for (const h of c.history) hist.append(el("div", { class: "rowline" },
+      el("span", { class: "grow" }, el("span", { class: "strong", text: `${CAP_TYPE[h.type] || h.type} ${won(h.amount)}원` }), el("span", { class: "msg", text: " · " + h.note })),
+      el("span", { class: "t", text: h.created_at.slice(5, 16).replace("T", " ") })));
+    $("cap-note").textContent = !c.trader_alive ? "트레이더가 꺼져 있어 지금은 바꿀 수 없습니다. 트레이더가 계좌를 다시 확인한 뒤에만 바꿉니다."
+      : c.virtual ? "페이퍼·관찰 모드: 가상 계좌라서 늘릴 때 가상 입금으로 기록합니다. 바꾼 금액은 수익·손실·낙폭으로 세지 않습니다."
+      : "늘리기는 이 계좌에 실제로 입금된 돈만 됩니다. 바꾼 금액은 수익·손실·낙폭으로 세지 않습니다. 운용하지 않는 돈은 토스 앱에서 빼 가도 됩니다(운용 자금까지 빼면 전체 중지).";
+    capPreview();
+  }
+
   // ---------- 갱신 ----------
   async function refresh() {
     document.body.classList.add("loading");
@@ -780,7 +990,7 @@ footer { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
       if (!r.ok) throw new Error(r.status);
       render(await r.json());
     } catch (e) {
-      $("footer").textContent = "대시보드 서버에 연결할 수 없습니다. 'uv run toss-trader dashboard'가 실행 중인지 확인하세요.";
+      $("footer").textContent = "대시보드 서버에 연결할 수 없습니다. 1분 안에 자동으로 다시 켜집니다. 바로 켜려면 바탕화면 '자동매매 대시보드' 바로가기(또는 dashboard.bat)를 실행하세요.";
     } finally { document.body.classList.remove("loading"); }
   }
   new ResizeObserver(() => state && drawChart(state)).observe($("chart-wrap"));
