@@ -61,6 +61,7 @@
 | 2 | 페이퍼 10거래일 무사고 (중복 주문·대사 오류·누락 0건, 긴급정지·재부팅 실습) | 0 / 10일 |
 | 3 | `docs\VALIDATION_TEMPLATE.md` 작성 | 안 함 |
 | 4 | 실거래 코드 보완 (4절) | ✅ 완료 (업데이트 후 확인 1건 남음) |
+| 5 | 하프 켈리 성향(v1.3.0k) 검증 (5-5절) | **미실행** — 실제 데이터 백테스트 안 함. 페이퍼 전용, 실거래 모드에서는 선택 거부 |
 
 ---
 
@@ -135,6 +136,32 @@ uv run python scripts\backtest.py --data-dir data\bt-20261023 --start auto
 (`scripts\backtest.py --start auto --sweep`: 방식 × 시장 흐름 필터 × 비중 50/70/100%)으로 최대 낙폭 10% 안쪽 설정을
 고른 뒤 버전 1.1.0으로 페이퍼 운영.
 
+### 5-5. 하프 켈리 성향 검증: 미실행 (2026-12-27 추가)
+
+5-4절에 미완으로 남은 "비중 50/70/100% 탐색"을 고정 비율 대신 **변동성에 맞춰 비중을 바꾸는 규칙**으로 대신해 보는 성향이다
+(성향 `kelly`, 전략 v1.3.0k). 방법·설정·한계는 `docs\KELLY_REBALANCE.md`.
+
+| 항목 | 상태 |
+|---|---|
+| 코드·단위 테스트(합성 데이터) | ✅ 켈리 비중 계산, 리밸런싱 판단, 미래 정보 미사용, 위험 게이트 통과, 기존 성향 3종 결과 불변 |
+| 실제 데이터 개발 구간 비교 (`--kelly-compare`) | ❌ **미실행** — 개발한 Mac에 가격 데이터가 없다. 운영 PC에서 실행 |
+| 실제 데이터 검증 구간 평가 (`reports\backtest\1.3.0k.md`) | ❌ **미실행** |
+| 페이퍼 운영 | 0 / 10일 |
+| 실거래 | **금지** — 코드가 실거래(approve·auto) 모드에서 이 성향의 선택과 매수를 거부한다 |
+
+```powershell
+cd C:\toss-trader
+uv run python scripts\backtest.py --data-dir data\bt-YYYYMMDD --start auto --kelly-compare   # ① 개발 구간 비교(몇 번이든)
+.venv\Scripts\python.exe scripts\set_profile.py kelly                                        # ② 페이퍼·관찰 모드에서 성향 선택
+uv run python scripts\backtest.py --data-dir data\bt-YYYYMMDD --start auto                   # ③ 검증 구간 1회 평가
+```
+
+- 켈리 비중은 신호의 우위를 만들지 않는다. 매수 조건은 안정형(v1.0.0, 검증 구간 불합격)과 같고 **얼마나 실을지**만 바꾼다.
+  기대하는 것은 낙폭 감소이고, 합격(최대 낙폭 < 10%)한다는 보장은 없다. 결과가 나오기 전에는 어떤 수치도 적지 않는다.
+- ①의 결과에서 안정형 줄과 비교해 낙폭·수익률·평균 비중·주문 수·수수료를 본다(읽는 법은 `KELLY_REBALANCE.md` 4절).
+- ③에서 합격해도 관문 2(페이퍼 10거래일)와 사용자의 명시적 결정이 있어야 실거래를 연다. 여는 방법은 설정이 아니라
+  코드 변경(`config.py`의 `PAPER_ONLY_SIZING_MODES`)이다.
+
 ## 6. 실거래 전환 절차 (관문 통과 후)
 
 `docs\OPERATIONS.md` 3절 기준.
@@ -158,5 +185,6 @@ uv run python scripts\backtest.py --data-dir data\bt-20261023 --start auto
 
 1. ~~실거래 코드 보완~~ ✅ → 업데이트 후 `spec\openapi.json`에서 커서 파라미터 이름 확인 (4절)
 2. **전략 v1.1.0** — 5-3절 ①~③. 검증 구간 합격 전까지는 실거래 금지
+   - 또는 **하프 켈리 성향(v1.3.0k)** — 5-5절 ①~③ (아직 미실행). 어느 쪽이든 검증 구간 합격이 먼저다
 3. **페이퍼 10거래일** — 지금 돌고 있는 페이퍼 운영을 이어간다 (v1.1.0을 정하면 그 설정으로 다시 센다)
 4. **`VALIDATION_TEMPLATE.md` 작성** → 6절 절차 0~7

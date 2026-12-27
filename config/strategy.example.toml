@@ -60,8 +60,25 @@ exit_below_ma_short = true
 forecast_exit_status = "shadow"
 forecast_exit_consecutive_days = 2
 
-[sizing]                # 비중 상한: 한 번에 사는 금액 ≤ 평가자산 × 비율 (100이면 예산 전부)
-max_position_pct = "100"
+[sizing]                # 비중
+mode = "all_in"         # all_in = 살 때 예산 전부·팔 때 전부 / half_kelly = 아래 [kelly]·[rebalance]로 비중 조절(페이퍼 전용)
+max_position_pct = "100"  # 비중 상한: 보유 금액 ≤ 평가자산 × 비율 (100이면 예산 전부)
+
+[kelly]                 # sizing.mode = "half_kelly"일 때만 쓴다. docs/KELLY_REBALANCE.md
+multiplier = "0.5"            # 켈리 배수 (0.5 = 하프 켈리). 목표 비중 = 배수 × 기대 초과수익 ÷ 수익률 분산
+max_weight_pct = "100"        # 목표 비중 상한(%). max_position_pct와 둘 중 작은 쪽
+mean_window_days = 250        # 기대 수익 추정 창(거래일, 판단 전날까지)
+var_window_days = 60          # 분산 추정 창(거래일, 판단 전날까지)
+min_samples = 60              # 수익률 표본이 이보다 적으면 목표 비중 0(사지 않음)
+risk_free_pct = "2.5"         # 연 무위험 수익률(%)
+shrinkage = "0.5"             # 표본 초과수익에 곱하는 축소 계수(표본 평균은 오차가 커서 절반만 믿는다)
+max_excess_return_pct = "6"   # 연 기대 초과수익 상한(%)
+use_forecast = false          # true면 Timestral 중앙값이 더 낮을 때 그 값을 쓴다(비중을 줄이는 쪽으로만)
+
+[rebalance]             # sizing.mode = "half_kelly"일 때만 쓴다
+band_pct = "10"               # 허용 폭(%p). 현재 비중이 목표에서 이만큼 벗어나야 거래. 한 주 비중보다 작으면 한 주 비중이 폭
+min_interval_days = 5         # 마지막 체결 뒤 이 일수(달력일) 안에는 비중을 늘리지 않는다(줄이는 것은 바로)
+min_trade_krw = 10000         # 이보다 작은 금액의 거래는 하지 않는다(목표 0으로 전량 정리는 예외)
 
 [freshness]             # 분석 결과 유효시간(분). 예측은 risk.toml의 insight_max_age_min(30)
 market_max_age_min = 45   # market_job 14:30 → 15:00 판단

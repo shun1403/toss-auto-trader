@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
@@ -30,6 +30,7 @@ from toss_trader.insights.reader import InsightRead
 from toss_trader.ledger import Ledger
 from toss_trader.market_data import Quote
 from toss_trader.money import buy_quantity, round_to_tick, tick_size
+from toss_trader.sizing import KellyResult, RebalancePlan, ReturnStats, kelly_weight, plan_rebalance
 
 
 class Decision(StrEnum):
@@ -72,6 +73,8 @@ class EvidenceInputs:
     commission_rate: Decimal | None
     recent_forecast_q90: list[float] = field(default_factory=list)  # 최근 거래일 순, 마지막이 오늘
     equity: int | None = None  # 평가자산(전략 현금 + 보유 평가). 비중 상한 계산용
+    last_trade_date: date | None = None  # 이 종목의 마지막 체결일(리밸런싱 최소 간격용)
+    paper_only_blocked: bool = False  # 페이퍼 전용 전략인데 실거래 모드다 → 매수하지 않는다
 
 
 @dataclass(frozen=True)
@@ -336,35 +339,13 @@ def decide(inp: EvidenceInputs, cfg: StrategyConfig) -> Dossier:
     reasons: list[str] = []
     qty = limit = None
 
-    if inp.position_qty > 0:
+    if cfg.sizing.mode == "half_kelly":
+        decision, qty, limit = _decide_kelly(inp, cfg, market, layers, reasons)
+    elif inp.position_qty > 0:
         decision, qty, limit = _decide_exit(inp, cfg, market, reasons)
     else:
         decision = Decision.BUY
-        if inp.quote.stale or inp.quote.price is None:
-            reasons.append("PRICE_STALE")
-        for key in ("L1", "L2"):
-            r = layers[key]
-            if r.status == "shadow":
-                continue
-            if r.passed is None:
-                reasons.append(f"{key}_NO_DATA")
-            elif not r.passed:
-                reasons.append(f"{key}_FAIL")
-        l3 = layers["L3"]
-        if l3.status == "active":
-            if l3.passed is None:
-                reasons.append("L3_NO_DATA")
-            elif not l3.passed:
-                reasons.append("L3_FAIL")
-        veto_codes = {"V1": "V1_NEWS_HIGH", "V2": "V2_EVENT_DAY", "V3": "V3_STOCK_STATE"}
-        for key, code in veto_codes.items():
-            r = layers[key]
-            if r.status == "shadow":
-                continue
-            if r.passed is None:
-                reasons.append(f"{key}_NO_DATA")
-            elif not r.passed:
-                reasons.append(code)
+        reasons += entry_blockers(inp, layers)
         if inp.best_ask is None:
             reasons.append("ORDERBOOK_MISSING")
         elif inp.buy_budget is None or inp.commission_rate is None:
@@ -393,6 +374,164 @@ def decide(inp: EvidenceInputs, cfg: StrategyConfig) -> Dossier:
         reason_codes=reasons,
         data_time=inp.quote.at,
     )
+
+
+def entry_blockers(inp: EvidenceInputs, layers: dict[str, LayerResult]) -> list[str]:
+    """새로 사거나 비중을 늘리면 안 되는 이유(6.8). 비어 있으면 "사도 된다"."""
+    reasons: list[str] = []
+    if inp.quote.stale or inp.quote.price is None:
+        reasons.append("PRICE_STALE")
+    for key in ("L1", "L2"):
+        r = layers[key]
+        if r.status == "shadow":
+            continue
+        if r.passed is None:
+            reasons.append(f"{key}_NO_DATA")
+        elif not r.passed:
+            reasons.append(f"{key}_FAIL")
+    l3 = layers["L3"]
+    if l3.status == "active":
+        if l3.passed is None:
+            reasons.append("L3_NO_DATA")
+        elif not l3.passed:
+            reasons.append("L3_FAIL")
+    veto_codes = {"V1": "V1_NEWS_HIGH", "V2": "V2_EVENT_DAY", "V3": "V3_STOCK_STATE"}
+    for key, code in veto_codes.items():
+        r = layers[key]
+        if r.status == "shadow":
+            continue
+        if r.passed is None:
+            reasons.append(f"{key}_NO_DATA")
+        elif not r.passed:
+            reasons.append(code)
+    return reasons
+
+
+# ---------------------------------------------------------------- 하프 켈리 비중 + 리밸런싱 (sizing.mode = half_kelly)
+
+_HOLD = (Decision.HOLD, None, None)
+_PLAN_HOLD_CODES = {
+    "IN_BAND": "REBALANCE_IN_BAND", "SUB_SHARE": "REBALANCE_SUB_SHARE", "MIN_INTERVAL": "REBALANCE_MIN_INTERVAL",
+    "MIN_TRADE": "REBALANCE_MIN_TRADE", "BAD_INPUT": "REBALANCE_BAD_INPUT",
+}
+
+
+def _pct(v: Decimal | float | None, digits: int = 1) -> str:
+    return "-" if v is None else f"{float(v) * 100:.{digits}f}%"
+
+
+def _forecast_daily_log(inp: EvidenceInputs, cfg: StrategyConfig) -> float | None:
+    """Timestral 중앙값(예측 기간 누적 로그수익률)의 하루 값. 예측이 없거나 형식이 다르면 None."""
+    data = inp.forecast.data if inp.forecast.ok else None
+    if not data or data.get("status") != "OK":
+        return None
+    for lv, q in zip(data.get("quantile_levels") or [], data.get("quantiles") or []):
+        if abs(lv - 0.5) < 1e-9:
+            return float(q) / cfg.forecast.horizon_days
+    return None
+
+
+def _kelly_layer(k: KellyResult, forecast_used: bool) -> LayerResult:
+    st = k.stats
+    if not k.ok:
+        n = f" (표본 {st.n_mean}개)" if st and st.n_mean else ""
+        return LayerResult("K1", "K1 켈리 비중", "active", None, detail=f"목표 비중 0 — 추정 불가: {k.reason}{n}",
+                           data_time=st.as_of if st else None)
+    source = {"history": "표본 × 축소", "history_capped": "상한", "forecast": "Timestral 중앙값"}[k.excess_source]
+    text = (f"목표 {_pct(k.weight)} = {k.multiplier} × f* {k.f_star:.2f} · 연 기대 초과수익 {_pct(k.used_excess_annual)}"
+            f"({source}; 표본 {_pct(k.sample_excess_annual)}"
+            + (f", 예측 {_pct(k.forecast_excess_annual)}" if k.forecast_excess_annual is not None else "")
+            + f") ÷ 연 변동성 {_pct(k.vol_annual)}² · 표본 평균 {st.n_mean}일·분산 {st.n_var}일")  # type: ignore[union-attr]
+    if forecast_used and k.forecast_excess_annual is None:
+        text += " · 예측 없음(과거 수익률만 사용)"
+    return LayerResult("K1", "K1 켈리 비중", "active", k.weight > 0, value=text,
+                       threshold=f"상한 {_pct(k.cap)}", data_time=st.as_of if st else None,
+                       detail="기대 초과수익 ≤ 0 → 목표 0" if k.weight == 0 else "")
+
+
+def _rebalance_layer(p: RebalancePlan, cfg: StrategyConfig, qty: int, note: str) -> LayerResult:
+    text = (f"현재 {_pct(p.current_weight)}({qty}주) → 목표 {_pct(p.target_weight)} · 허용 폭 {_pct(p.band)}"
+            f"(설정 {cfg.rebalance.band_pct}%, 한 주 {_pct(p.share_weight)}) · {note}")
+    return LayerResult("K2", "K2 리밸런싱", "active", p.reason != "BAD_INPUT", value=text)
+
+
+def _decide_kelly(
+    inp: EvidenceInputs, cfg: StrategyConfig, market: dict[str, Any] | None, layers: dict[str, LayerResult],
+    reasons: list[str],
+) -> tuple[Decision, int | None, int | None]:
+    """추세·거부권 판정은 그대로 두고, 얼마나 실을지만 켈리 목표 비중으로 정한다.
+
+    1. 보유 중이고 기존 청산 규칙(손절·추세 이탈 등)에 걸리면 전량 매도 — all_in과 같다.
+    2. 목표 비중을 추정한다. 추정할 수 없으면 사지도 팔지도 않는다.
+    3. 목표보다 허용 폭 이상 무거우면 줄인다(거부권과 무관 — 위험을 줄이는 쪽).
+    4. 목표보다 허용 폭 이상 가벼우면, 매수 조건(L1·L2·L3·거부권)이 모두 통과한 때에만 늘린다.
+    """
+    qty = inp.position_qty
+    if qty > 0:
+        exit_reasons: list[str] = []
+        out = _decide_exit(inp, cfg, market, exit_reasons)
+        if exit_reasons != ["ALREADY_HELD"]:
+            reasons += exit_reasons
+            return out
+
+    stats = ReturnStats.from_json((market or {}).get("extra", {}).get("kelly"))
+    fc = _forecast_daily_log(inp, cfg) if cfg.kelly.use_forecast else None
+    k = kelly_weight(stats, cfg.kelly, cap_pct=cfg.sizing.max_position_pct, forecast_daily_log=fc)
+    layers["K1"] = _kelly_layer(k, cfg.kelly.use_forecast)
+    held = ["ALREADY_HELD"] if qty > 0 else []
+    price = inp.quote.price if not inp.quote.stale else None
+    if not k.ok:
+        reasons += [*held, "KELLY_NO_DATA"]
+        return _HOLD
+    if price is None or inp.equity is None or inp.equity <= 0:
+        reasons += [*held, "PRICE_STALE" if price is None else "EQUITY_UNKNOWN"]
+        return _HOLD
+
+    plan = plan_rebalance(target_weight=k.weight, qty=qty, price=price, equity=inp.equity, rule=cfg.rebalance,
+                          today=inp.now.date(), last_trade=inp.last_trade_date, max_weight=k.cap or Decimal(1))
+    if plan.action == "SELL":
+        if inp.best_bid is None:
+            layers["K2"] = _rebalance_layer(plan, cfg, qty, "매도 호가 없음: 거래 없음")
+            reasons += [*held, "ORDERBOOK_MISSING"]
+            return _HOLD
+        code = "KELLY_EXIT" if plan.reason == "EXIT_TO_ZERO" else "REBALANCE_DOWN"
+        layers["K2"] = _rebalance_layer(plan, cfg, qty, f"매도 {plan.qty}주 → {plan.target_qty}주 ({code})")
+        reasons.append(code)
+        return Decision.SELL, plan.qty, round_to_tick(inp.best_bid, is_etf=True, direction="down")
+    if plan.action == "NONE":
+        notes = {"IN_BAND": "폭 안: 거래 없음", "SUB_SHARE": "한 주 미만 차이: 거래 없음",
+                 "MIN_INTERVAL": f"마지막 체결({inp.last_trade_date}) 뒤 {cfg.rebalance.min_interval_days}일 안: 늘리지 않음",
+                 "MIN_TRADE": f"거래 금액 < {cfg.rebalance.min_trade_krw:,}원: 거래 없음", "BAD_INPUT": "입력 오류: 거래 없음"}
+        layers["K2"] = _rebalance_layer(plan, cfg, qty, notes[plan.reason])
+        reasons += [*held, *([] if qty > 0 else entry_blockers(inp, layers)),
+                    "KELLY_ZERO" if k.weight == 0 else _PLAN_HOLD_CODES[plan.reason]]
+        return _HOLD
+
+    # 늘리는 쪽: 매수 조건과 거부권을 모두 통과해야 한다
+    blockers = entry_blockers(inp, layers)
+    if inp.paper_only_blocked:
+        blockers.append("PAPER_ONLY_STRATEGY")
+    if not blockers:
+        if inp.best_ask is None:
+            blockers.append("ORDERBOOK_MISSING")
+        elif inp.buy_budget is None or inp.commission_rate is None:
+            blockers.append("BUDGET_UNKNOWN")
+    if blockers:
+        layers["K2"] = _rebalance_layer(plan, cfg, qty, f"매수 {plan.qty}주가 필요하지만 매수 조건 미통과: 늘리지 않음")
+        reasons += [*held, *blockers]
+        return _HOLD
+    limit = round_to_tick(inp.best_ask, is_etf=True, direction="up")  # type: ignore[arg-type]
+    room = int(k.weight * Decimal(inp.equity) / Decimal(limit)) - qty  # 지정가 기준으로도 목표를 넘지 않게
+    buy = min(plan.qty, room, buy_quantity(inp.buy_budget, limit, inp.commission_rate))  # type: ignore[arg-type]
+    if buy <= 0:
+        layers["K2"] = _rebalance_layer(plan, cfg, qty, f"매수 {plan.qty}주가 필요하지만 예산·상한으로 0주: 거래 없음")
+        reasons += [*held, "QTY_ZERO"]
+        return _HOLD
+    code = "REBALANCE_UP" if qty > 0 else "KELLY_ENTRY"
+    layers["K2"] = _rebalance_layer(plan, cfg, qty, f"매수 {buy}주 → {qty + buy}주 ({code})"
+                                    + (f" · 예산·상한으로 {plan.qty}주에서 줄임" if buy < plan.qty else ""))
+    reasons.append(code)
+    return Decision.BUY, buy, limit
 
 
 def _decide_exit(
@@ -448,7 +587,7 @@ def render_markdown(d: Dossier, risk_line: str | None = None) -> str:
         head += f" {d.qty}주 @ {_won(d.limit_price)}"
     data_time = d.data_time.strftime("%H:%M:%S") if d.data_time else "-"
     lines = [head, f"전략 v{d.strategy_version} · 데이터 기준 {data_time}", ""]
-    for key in ("L1", "L2", "L3", "V1", "V2", "V3"):
+    for key in ("L1", "L2", "L3", "V1", "V2", "V3", "K1", "K2"):
         r = d.layers.get(key)
         if r is None:
             continue

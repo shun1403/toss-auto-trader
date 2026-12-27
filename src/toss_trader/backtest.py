@@ -7,6 +7,8 @@
 - 뉴스는 과거 재현이 불완전해 제외한다(V1 통과로 간주). 페이퍼·실거래 전진 기록으로 평가한다.
 - 손실 한도 중지는 적용하지 않고 "발동했을 날 수"만 센다(실거래에서는 사람이 재개해야 하므로).
 - 구간: 앞 2/3 개발, 뒤 1/3 검증. 검증 구간은 전략 버전별로 한 번만 평가한다(잠금 파일).
+- 하프 켈리 성향(sizing.mode = half_kelly)은 나눠 사고 나눠 판다. 매도 한 번(일부든 전부든)을 왕복 거래 1건으로 세고,
+  매수 수수료는 판 주수만큼 나눠 싣는다. `write_kelly_report`가 기존 성향 3종과 나란히 비교한다(개발 구간만).
 """
 
 from __future__ import annotations
@@ -86,6 +88,8 @@ class BacktestResult:
     drawdown_halt_days: int = 0
     daily_loss_halt_days: int = 0
     days_in_market: int = 0  # 종가 기준 보유 중이던 날 수
+    fills: list[tuple[date, str, int, int, int]] = field(default_factory=list)  # (날짜, BUY|SELL, 주수, 가격, 수수료)
+    weight_sum: float = 0.0  # 날마다 종가 기준 비중(보유 평가 ÷ 평가자산)의 합
     pending_tax: int = 0  # 끝까지 보유한 과세 종목을 마지막 날 팔았다면 낼 세금(세후 수익률 계산용)
 
     @property
@@ -112,6 +116,8 @@ class BacktestResult:
             "daily_loss_halt_days": self.daily_loss_halt_days,
             "exposure_pct": round(self.days_in_market / len(self.equity_curve) * 100, 1) if self.equity_curve else 0.0,
             "return_after_tax_pct": round((self.final_equity - self.pending_tax - self.initial) / self.initial * 100, 2),
+            "orders": len(self.fills),
+            "avg_weight_pct": round(self.weight_sum / len(self.equity_curve) * 100, 1) if self.equity_curve else 0.0,
         }
 
 
@@ -168,18 +174,30 @@ def run_backtest(
     peak = cash
     realized_by_day: dict[date, int] = {}
 
-    def sell(t: date, price: int, reason: str) -> None:
-        nonlocal cash, qty, cost_basis, entry
+    last_trade: date | None = None
+    lookback = WINDOW
+    if cfg.sizing.mode == "half_kelly":  # 켈리 평균 추정 창이 길면 그만큼 더 본다(실운영 market_job과 같게)
+        lookback = max(WINDOW, cfg.kelly.mean_window_days + 30)
+
+    def sell(t: date, price: int, reason: str, n: int | None = None) -> None:
+        """n주를 판다(None이면 전량). 원가와 매수 수수료는 판 주수 비율만큼 덜어낸다."""
+        nonlocal cash, qty, cost_basis, entry, last_trade
         assert entry is not None
-        proceeds = qty * price
+        n = qty if n is None else min(n, qty)
+        proceeds = n * price
         fee = estimate_commission(proceeds, commission_rate)
         cash += proceeds - fee
         res.total_costs += fee
-        costs = entry["fee"] + fee
-        pnl = proceeds - cost_basis - costs
-        res.round_trips.append(RoundTrip(entry["date"], t, qty, entry["price"], price, costs, pnl, reason))
+        res.fills.append((t, "SELL", n, price, fee))
+        last_trade = t
+        basis = cost_basis * n // qty
+        entry_fee = entry["fee"] * n // qty
+        costs = entry_fee + fee
+        pnl = proceeds - basis - costs
+        res.round_trips.append(RoundTrip(entry["date"], t, n, entry["price"], price, costs, pnl, reason))
         realized_by_day[t] = realized_by_day.get(t, 0) + pnl
-        qty, cost_basis, entry = 0, 0, None
+        qty, cost_basis = qty - n, cost_basis - basis
+        entry = {**entry, "fee": entry["fee"] - entry_fee} if qty else None
 
     for i, bar in enumerate(bars):
         t = bar.date
@@ -199,7 +217,7 @@ def run_backtest(
         snap = compute_snapshot(
             MarketInputs(
                 today=t,
-                etf=closes[max(0, i - WINDOW) : i],
+                etf=closes[max(0, i - lookback) : i],
                 kospi=_slice_before(data.kospi, k_dates, t, WINDOW + 1),
                 flows=_slice_before(data.flows, f_dates, t, WINDOW + 1),
                 spy=_slice_before(data.spy, s_dates, t, 10),
@@ -231,7 +249,7 @@ def run_backtest(
             warnings=[], trading_suspended=False, liquidation_trading=False,
             position_qty=qty, avg_cost=Decimal(cost_basis) / qty if qty else None,
             buy_budget=max(cash - risk.cash_reserve_krw, 0), commission_rate=commission_rate,
-            recent_forecast_q90=q90_hist, equity=cash + qty * close,
+            recent_forecast_q90=q90_hist, equity=cash + qty * close, last_trade_date=last_trade,
         )
         d = decide(inp, cfg)
         res.decisions.append((t, d.decision.value, tuple(d.reason_codes)))
@@ -240,15 +258,22 @@ def run_backtest(
             fee = estimate_commission(amount, commission_rate)
             cash -= amount + fee
             res.total_costs += fee
-            qty, cost_basis = d.qty, amount
-            entry = {"date": t, "price": d.limit_price, "fee": fee}
+            res.fills.append((t, "BUY", d.qty, d.limit_price, fee))
+            last_trade = t
+            if entry is None:
+                entry = {"date": t, "price": d.limit_price, "fee": fee}
+            else:  # 추가 매수(리밸런싱): 첫 매수일은 그대로, 매수가는 평균 단가
+                entry = {"date": entry["date"], "price": (cost_basis + amount) // (qty + d.qty), "fee": entry["fee"] + fee}
+            qty, cost_basis = qty + d.qty, cost_basis + amount
         elif d.decision is Decision.SELL and d.limit_price and qty > 0:
-            sell(t, d.limit_price, ",".join(d.reason_codes))
+            sell(t, d.limit_price, ",".join(d.reason_codes), d.qty)
 
         equity = cash + qty * close
         res.equity_curve.append((t, equity))
         if qty > 0:
             res.days_in_market += 1
+        if equity > 0:
+            res.weight_sum += qty * close / equity
         peak = max(peak, equity)
         if peak - equity >= risk.drawdown_limit_krw(peak):
             res.drawdown_halt_days += 1
@@ -659,6 +684,101 @@ def write_sweep_report(
     out_dir = Path(reports_dir) / "backtest"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"sweep-{base.version}-{datetime.now(KST):%Y%m%d-%H%M}.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------- 하프 켈리 비교 (개발 구간)
+
+KELLY_MULTIPLIERS = ("0.25", "0.5", "1.0")
+KELLY_BANDS = ("10", "20", "30")
+
+
+@dataclass
+class KellyCompareRow:
+    name: str
+    metrics: dict[str, Any]
+    is_kelly: bool = False
+
+    @property
+    def passes(self) -> bool:
+        return passes(self.metrics)
+
+
+def run_kelly_compare(
+    data: BacktestData, base: StrategyConfig, risk: RiskConfig, *, start: date, end: date, commission_rate: Decimal,
+    multipliers: tuple[str, ...] = KELLY_MULTIPLIERS, bands: tuple[str, ...] = KELLY_BANDS,
+) -> list[KellyCompareRow]:
+    """기존 성향 3종과 하프 켈리 성향(켈리 배수 × 허용 폭)을 같은 구간·같은 비용으로 돌린다.
+
+    성향이 바꾸는 값(방식, 필터, 비중, 손실 한도)만 `base`·`risk` 위에 덮어쓴다. 그 밖의 값(이동평균 기간 등)은
+    지금 설정 그대로다.
+    """
+    from toss_trader.profiles import PROFILES, configs_for
+
+    rows = []
+    for key, prof in PROFILES.items():
+        cfg, prisk = configs_for(prof, base, risk)
+        if not prof.paper_only:
+            res = run_backtest(data, cfg, prisk, start=start, end=end, commission_rate=commission_rate)
+            rows.append(KellyCompareRow(f"{prof.label} v{prof.version}", res.metrics()))
+            continue
+        for mult in multipliers:
+            for band in bands:
+                kcfg = apply_params(cfg, {"kelly.multiplier": mult, "rebalance.band_pct": band})
+                res = run_backtest(data, kcfg, prisk, start=start, end=end, commission_rate=commission_rate)
+                rows.append(KellyCompareRow(f"{prof.label} 배수 {mult} · 폭 {band}%", res.metrics(), True))
+    return rows
+
+
+def write_kelly_report(
+    data: BacktestData, base: StrategyConfig, risk: RiskConfig, reports_dir: Path, *, commission_rate: Decimal,
+    warmup: int = 260, start: date | None = None, notes: list[str] | None = None,
+    multipliers: tuple[str, ...] = KELLY_MULTIPLIERS, bands: tuple[str, ...] = KELLY_BANDS,
+) -> Path:
+    """개발 구간에서만 비교한다. 검증 구간과 잠금 파일은 건드리지 않는다(`write_sweep_report`와 같은 원칙)."""
+    days = analysis_days(data, warmup, start)
+    dev, val = split_periods(days)
+    rows = run_kelly_compare(data, base, risk, start=dev[0], end=dev[-1], commission_rate=commission_rate,
+                             multipliers=multipliers, bands=bands)
+    bh = buy_and_hold(data, dev[0], dev[-1])
+    k = base.kelly
+    lines = [
+        "# 하프 켈리 + 리밸런싱 비교 — 개발 구간",
+        "",
+        f"- 생성: {datetime.now(KST).isoformat(timespec='seconds')}",
+        f"- 대상: {data.symbol} · 수수료율 {commission_rate} · 초기금 {risk.initial_capital_krw:,}원 · "
+        f"예비금 {risk.cash_reserve_krw:,}원",
+        f"- 개발 구간만 사용: {dev[0]} ~ {dev[-1]} ({len(dev)}일). 검증 구간({val[0]} ~ {val[-1]})은 평가하지 않음",
+        f"- 데이터 시작일: {data_availability(data)}",
+        f"- 같은 기간 매수 후 보유: 수익률 {bh['return_pct']}% · 최대 낙폭 {bh['max_drawdown_pct']}%",
+        f"- 켈리 설정: 평균 창 {k.mean_window_days}일 · 분산 창 {k.var_window_days}일 · 최소 표본 {k.min_samples} · "
+        f"무위험 연 {k.risk_free_pct}% · 축소 {k.shrinkage} · 연 초과수익 상한 {k.max_excess_return_pct}% · "
+        f"비중 상한 {min(k.max_weight_pct, base.sizing.max_position_pct)}% · 최소 간격 {base.rebalance.min_interval_days}일 · "
+        f"최소 거래 {base.rebalance.min_trade_krw:,}원",
+        "- 판단은 종가 근사 + 슬리피지 1틱, 뉴스(V1)는 제외, 손실 한도 중지는 미적용(발동일 수만 집계)",
+        *(f"- {n}" for n in notes or []),
+        "",
+        "> 읽는 법: 켈리 비중은 신호의 우위를 만들지 않는다. 같은 매수 조건(안정형)에서 **얼마나 실을지**만 바꾼다.",
+        "> 그래서 안정형 줄과 비교해 최대 낙폭이 줄었는지, 그 대가로 수익률이 얼마나 줄었는지를 본다.",
+        "> 평균 비중이 낮으면 낙폭이 준 것은 덜 실었기 때문이다. 주문 수와 수수료가 늘었는지도 함께 본다.",
+        f"> 기준: 손익 > 0, 최대 낙폭 < {PASS_MAX_MDD_PCT:.0f}%, 왕복 {PASS_MIN_TRIPS}회 이상(켈리 줄은 매도 1번 = 왕복 1건).",
+        "> 한 칸만 좋은 값이 아니라 **이웃 칸도 함께 괜찮은** 배수·폭을 고른다. 고른 값은 `config\\strategy.toml`의",
+        "> `[kelly] multiplier`, `[rebalance] band_pct`에 적고 `scripts\\backtest.py --start auto`로 검증 구간을 **한 번** 평가한다.",
+        "",
+        "| 기준 | 설정 | 수익률 | 최대 낙폭 | 왕복 | 주문 수 | 수수료(원) | 평균 비중 | 보유일 비중 | 낙폭 중지일 |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in rows:
+        m = r.metrics
+        lines.append(
+            f"| {'✅' if r.passes else '·'} | {r.name} | {m['return_pct']}% | {m['max_drawdown_pct']}% | "
+            f"{m['round_trips']} | {m['orders']} | {m['total_costs']:,} | {m['avg_weight_pct']}% | "
+            f"{m['exposure_pct']}% | {m['drawdown_halt_days']} |"
+        )
+    out_dir = Path(reports_dir) / "backtest"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"kelly-{base.version}-{datetime.now(KST):%Y%m%d-%H%M}.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 

@@ -26,6 +26,11 @@ class Profile:
     summary: str
     backtest: str  # 매매 방식 비교 백테스트(2015-07 ~ 2026-10, 10만원) 결과
     changes: Changes
+    paper_only: bool = False  # 실거래(승인·자동) 모드에서는 고를 수 없다
+
+
+class ProfileNotAllowed(ValueError):
+    """이 모드에서는 고를 수 없는 성향."""
 
 
 PROFILES: dict[str, Profile] = {
@@ -37,7 +42,7 @@ PROFILES: dict[str, Profile] = {
             "strategy.toml": {
                 None: {"version": '"1.0.0"'},
                 "entry": {"rule": '"trend"', "market_filter": "true"},
-                "sizing": {"max_position_pct": '"100"'},
+                "sizing": {"mode": '"all_in"', "max_position_pct": '"100"'},
                 "veto": {"news_veto": "true"},
             },
             "risk.toml": {None: {"max_drawdown_pct": None, "daily_realized_loss_limit_pct": None}},
@@ -51,7 +56,7 @@ PROFILES: dict[str, Profile] = {
             "strategy.toml": {
                 None: {"version": '"1.1.0a"'},
                 "entry": {"rule": '"breakout"', "market_filter": "false"},
-                "sizing": {"max_position_pct": '"100"'},
+                "sizing": {"mode": '"all_in"', "max_position_pct": '"100"'},
                 "veto": {"news_veto": "true"},
             },
             "risk.toml": {None: {"max_drawdown_pct": '"25"', "daily_realized_loss_limit_pct": '"5"'}},
@@ -66,14 +71,31 @@ PROFILES: dict[str, Profile] = {
             "strategy.toml": {
                 None: {"version": '"1.2.1h"'},
                 "entry": {"rule": '"hold"', "market_filter": "false"},
-                "sizing": {"max_position_pct": '"100"'},
+                "sizing": {"mode": '"all_in"', "max_position_pct": '"100"'},
                 "veto": {"news_veto": "false"},
             },
             "risk.toml": {None: {"max_drawdown_pct": '"40"', "daily_realized_loss_limit_pct": '"10"'}},
         },
     ),
+    "kelly": Profile(
+        "kelly", "하프 켈리형", "1.3.0k",
+        "안정형과 같은 조건(추세 + 시장 흐름 필터, 3% 손절·20일선 이탈 매도)으로 사도 되는지 정하고, 얼마나 실을지는 "
+        "하프 켈리 목표 비중(변동성이 크면 덜, 최근 1년 수익이 나쁘면 0)으로 정해 허용 폭을 벗어날 때만 주 단위로 맞춘다. "
+        "손실 중지는 안정형과 같음(최고점 대비 5,000원·하루 2,000원). 페이퍼 전용",
+        "실제 데이터 백테스트 미실행 (docs/KELLY_REBALANCE.md)",
+        {
+            "strategy.toml": {
+                None: {"version": '"1.3.0k"'},
+                "entry": {"rule": '"trend"', "market_filter": "true"},
+                "sizing": {"mode": '"half_kelly"', "max_position_pct": '"100"'},
+                "veto": {"news_veto": "true"},
+            },
+            "risk.toml": {None: {"max_drawdown_pct": None, "daily_realized_loss_limit_pct": None}},
+        },
+        paper_only=True,
+    ),
 }
-ALIASES = {"default": "stable", "trend": "stable", "breakout": "aggressive", "c": "hold"}
+ALIASES = {"default": "stable", "trend": "stable", "breakout": "aggressive", "c": "hold", "half_kelly": "kelly"}
 # 성향 정의가 바뀌어 버전이 오르면, 옛 버전을 쓰던 PC는 업데이트 때 새 정의로 다시 적용한다(migrate_config)
 UPGRADES = {"1.2.0h": "hold"}
 
@@ -81,7 +103,7 @@ UPGRADES = {"1.2.0h": "hold"}
 def resolve(name: str) -> Profile:
     key = ALIASES.get(name.lower(), name.lower())
     if key not in PROFILES:
-        raise KeyError(f"알 수 없는 성향: {name} (stable·aggressive·hold)")
+        raise KeyError(f"알 수 없는 성향: {name} ({'·'.join(PROFILES)})")
     return PROFILES[key]
 
 
@@ -132,12 +154,46 @@ def set_keys(text: str, section: str | None, values: dict[str, str | None], tag:
     return "\n".join(lines) + "\n"
 
 
-def apply_profile(config_dir: Path, name: str, changes: Changes | None = None) -> list[str]:
-    """설정 파일을 고치고, 고친 설정을 읽어 검증한다. 실패하면 원래대로 되돌리고 예외를 다시 낸다."""
-    from toss_trader.config import load_config
+def configs_for(profile: Profile, strategy=None, risk=None):
+    """성향을 적용한 (StrategyConfig, RiskConfig). 파일을 고치지 않는다 — 백테스트 비교용."""
+    from toss_trader.config import RiskConfig, StrategyConfig
+
+    def value(raw: str | None):
+        return None if raw is None else tomllib.loads(f"v = {raw}")["v"]
+
+    s = (strategy or StrategyConfig()).model_dump()
+    for section, values in profile.changes.get("strategy.toml", {}).items():
+        (s if section is None else s[section]).update({k: value(v) for k, v in values.items()})
+    r = (risk or RiskConfig()).model_dump()
+    for section, values in profile.changes.get("risk.toml", {}).items():
+        (r if section is None else r[section]).update({k: value(v) for k, v in values.items()})
+    return StrategyConfig.model_validate(s), RiskConfig.model_validate(r)
+
+
+def not_allowed_reason(profile: Profile, mode) -> str | None:
+    """이 모드에서 성향을 고를 수 없으면 이유를, 고를 수 있으면 None."""
+    from toss_trader.config import Mode
+
+    if profile.paper_only and mode in (Mode.APPROVE, Mode.AUTO):
+        return (f"{profile.label}(v{profile.version})은 페이퍼 전용이라 {mode.value} 모드에서는 고를 수 없다. "
+                "실거래 허용은 docs/LIVE_READINESS.md의 관문(백테스트 합격, 페이퍼 10거래일)을 통과한 뒤 사용자가 따로 정한다")
+    return None
+
+
+def apply_profile(config_dir: Path, name: str, changes: Changes | None = None, *, mode=None) -> list[str]:
+    """설정 파일을 고치고, 고친 설정을 읽어 검증한다. 실패하면 원래대로 되돌리고 예외를 다시 낸다.
+
+    `mode`는 지금 실제로 도는 모드(CLI `mode` 명령 반영). 안 주면 app.toml의 모드로 본다.
+    페이퍼 전용 성향을 실거래 모드에서 고르면 파일을 건드리지 않고 `ProfileNotAllowed`.
+    """
+    from toss_trader.config import load_app_config, load_config
 
     profile = resolve(name) if changes is None else None
     config_dir = Path(config_dir)
+    if profile is not None and profile.paper_only:
+        reason = not_allowed_reason(profile, mode if mode is not None else load_app_config(config_dir).mode)
+        if reason:
+            raise ProfileNotAllowed(reason)
     backups: dict[Path, str] = {}
     changed = []
     try:

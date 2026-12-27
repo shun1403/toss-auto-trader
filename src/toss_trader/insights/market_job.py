@@ -25,6 +25,7 @@ from toss_trader.config import StrategyConfig
 from toss_trader.insights.reader import write_insight
 from toss_trader.ledger import Ledger
 from toss_trader.logsetup import get_logger
+from toss_trader.sizing import return_stats
 
 log = get_logger(__name__)
 KST = ZoneInfo("Asia/Seoul")
@@ -208,6 +209,10 @@ def compute_snapshot(inp: MarketInputs, cfg: StrategyConfig, *, generated_at: da
         f"표본 {len(vols)}개",
     )
 
+    extra: dict[str, Any] = {"usdkrw": inp.usdkrw_now}
+    if cfg.sizing.mode == "half_kelly":  # 켈리 비중 입력: D-1까지의 종가만 쓴다(etf는 위에서 오늘 이전으로 걸렀다)
+        extra["kelly"] = return_stats(etf_closes, cfg.kelly, as_of=etf[-1].date if etf else None).to_json()
+
     return MarketSnapshot(
         date=inp.today,
         generated_at=generated_at,
@@ -218,7 +223,7 @@ def compute_snapshot(inp: MarketInputs, cfg: StrategyConfig, *, generated_at: da
         input_hash=_hash_inputs(inp),
         etf_high_entry=_extreme([b.high for b in etf], cfg.entry.breakout_high_days, max),
         etf_low_exit=_extreme([b.low for b in etf], cfg.entry.breakout_exit_low_days, min),
-        extra={"usdkrw": inp.usdkrw_now},
+        extra=extra,
     )
 
 
@@ -323,6 +328,8 @@ async def fetch_flows(fetch_page, count: int) -> list[FlowDay]:
 
 async def fetch_inputs(client: Any, ledger: Ledger, today: date, etf_symbol: str, cfg: StrategyConfig) -> MarketInputs:
     lookback = max(cfg.market.flow.lookback_days, cfg.market.volatility.lookback_days) + 30
+    if cfg.sizing.mode == "half_kelly":  # 켈리 평균 추정 창만큼의 수익률(종가 +1개)이 필요하다
+        lookback = max(lookback, cfg.kelly.mean_window_days + 30)
     etf = await fetch_daily_bars(lambda b: client.get_candles(etf_symbol, "1d", before=b), lookback)
     kospi = await fetch_daily_bars(lambda b: client.get_market_indicator_candles("KOSPI", "1d", before=b), lookback)
     spy = await fetch_daily_bars(lambda b: client.get_candles(cfg.market.overseas.symbol, "1d", before=b), 5)

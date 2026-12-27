@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 
 from toss_trader import capital
 from toss_trader.approval import ApprovalQueue
-from toss_trader.config import Config, Mode
+from toss_trader.config import Config, Mode, paper_only_block_reason
 from toss_trader.evidence import Decision, Dossier, EvidenceInputs, decide, save_dossier
 from toss_trader.execution import Executor, IntentState, OPEN_STATES, OrderPort
 from toss_trader.insights.events import EventCheck, EventsFileError, check_events, load_events
@@ -127,6 +127,9 @@ class TraderApp:
         self.ledger.ensure_initial(self.cfg.risk.initial_capital_krw)
         self.ledger.log_event("INFO", "TRADER_START", f"mode={self.mode().value}")
         self.notifier.info("TRADER_START", f"트레이더 시작 (모드 {self.mode().value})")
+        blocked = paper_only_block_reason(self.cfg.strategy, self.mode())
+        if blocked:  # 설정 파일의 모드는 페이퍼인데 CLI·실행 인자로 실거래 모드가 된 경우
+            self.notifier.error("PAPER_ONLY_STRATEGY", f"{blocked}. 매수하지 않는다(매도는 그대로)")
         await self._refresh_commission()
         try:
             await self.executor.sync()
@@ -231,7 +234,19 @@ class TraderApp:
             commission_rate=self.commission,
             recent_forecast_q90=self._recent_q90(),
             equity=equity,
+            last_trade_date=self._last_trade_date(self.symbol),
+            paper_only_blocked=paper_only_block_reason(self.cfg.strategy, self.mode()) is not None,
         )
+
+    def _last_trade_date(self, symbol: str) -> date | None:
+        """이 종목의 마지막 체결일(리밸런싱 최소 간격용). 읽을 수 없는 값이면 오늘로 본다(늘리지 않는 쪽)."""
+        row = self.ledger.conn.execute("SELECT MAX(filled_at) FROM fills WHERE symbol=?", (symbol,)).fetchone()
+        if not row or not row[0]:
+            return None
+        try:
+            return datetime.fromisoformat(row[0]).astimezone(KST).date()
+        except ValueError:
+            return self.now().date()
 
     def _events(self, day: date) -> EventCheck:
         try:
@@ -269,6 +284,11 @@ class TraderApp:
             return None
         if mode is Mode.OBSERVE:
             self.ledger.log_event("INFO", "OBSERVE_SIGNAL", f"{sig.action} {sig.qty}@{sig.limit_price}")
+            return None
+        blocked = paper_only_block_reason(self.cfg.strategy, mode)
+        if sig.action == "BUY" and blocked:  # 페이퍼 전용 전략은 실거래 모드에서 사지 않는다(매도는 막지 않는다)
+            self.ledger.log_event("WARN", "PAPER_ONLY_STRATEGY", f"{sig.symbol} {sig.qty}@{sig.limit_price} 매수 건너뜀")
+            self.notifier.error("PAPER_ONLY_STRATEGY", f"{blocked}. 매수하지 않는다(매도는 그대로)")
             return None
         if (mode is Mode.PAPER) != (self.port_kind == "paper"):
             self.notifier.error("MODE_PORT_MISMATCH",
@@ -464,7 +484,7 @@ class TraderApp:
             self.notifier.warn("PROFILE_SKIPPED", "미체결·승인 대기 주문이 있어 성향을 바꾸지 않았습니다. 정리된 뒤 다시 누르세요")
             return
         try:
-            lines = apply_profile(self.config_dir, req["profile"])
+            lines = apply_profile(self.config_dir, req["profile"], mode=self.mode())
         except Exception as e:
             self.notifier.error("PROFILE_FAILED", f"{type(e).__name__}: {e} — 관리자 창에서 set_profile.py를 실행하세요")
             return
