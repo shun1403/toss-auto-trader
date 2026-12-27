@@ -134,10 +134,10 @@ $riskToml = Join-Path $target "config\risk.toml"
 $dbFile = Join-Path $target "state\trader.sqlite3"
 if (-not (Test-Path $riskToml)) {
     if (Test-Path $dbFile) {
-        Warn "기존 원장(state\trader.sqlite3)이 있어 운용 금액을 묻지 않습니다(원장의 최초 금액은 바꿀 수 없음)."
+        Warn "기존 원장(state\trader.sqlite3)이 있어 운용 금액을 묻지 않습니다(금액은 대시보드 '운용 자금' 카드에서 바꿉니다)."
     } else {
         Write-Host "  자동매매 전용 계좌에 넣은 금액을 원 단위로 입력하세요. 이 금액과 그 안의 수익만 운용합니다."
-        Write-Host "  (설치 뒤에는 바꿀 수 없습니다. 바로 Enter를 누르면 100000)"
+        Write-Host "  (최초 금액입니다. 설치 뒤에는 대시보드 '운용 자금' 카드에서 늘리거나 줄입니다. 바로 Enter를 누르면 100000)"
         $capital = 0
         while ($capital -lt 30000) {
             $ans = (Read-Host "  운용 금액(원)").Trim().Replace(",", "")
@@ -224,16 +224,17 @@ if (-not $missing) {
     Info "토스 키를 넣기 전이라 서비스는 시작하지 않았습니다."
 }
 Start-ScheduledTask -TaskPath "\toss-trader\" -TaskName "dashboard" -ErrorAction SilentlyContinue
-$lnk = Join-Path ([Environment]::GetFolderPath("CommonDesktopDirectory")) "자동매매 대시보드.url"
-"[InternetShortcut]`r`nURL=http://127.0.0.1:8765/`r`n" | Set-Content -Path $lnk -Encoding ASCII
-Start-Sleep -Seconds 2
+# 바탕화면 바로가기는 install_windows.ps1이 만든다. 서버가 응답할 때까지(최대 20초) 기다렸다가 브라우저를 연다.
+for ($i = 0; $i -lt 20; $i++) {
+    try { $tcp = New-Object Net.Sockets.TcpClient; $tcp.Connect("127.0.0.1", 8765); $tcp.Close(); break } catch { Start-Sleep -Seconds 1 }
+}
 Start-Process "http://127.0.0.1:8765/"
 
 Write-Host ""
 Write-Host "==============================================" -ForegroundColor Green
 Write-Host " 설치 완료" -ForegroundColor Green
 Write-Host "==============================================" -ForegroundColor Green
-Write-Host "  대시보드: 바탕화면 '자동매매 대시보드' (http://127.0.0.1:8765)"
+Write-Host "  대시보드: 바탕화면 '자동매매 대시보드' (http://127.0.0.1:8765) — 꺼져 있어도 바로가기가 다시 켭니다"
 Write-Host "  처음 설치면 '관찰' 모드입니다(장중 15분마다 근거 카드만 만들고 주문은 안 함). 다시 실행한 경우 기존 모드 유지."
 Write-Host "  다음 단계: 며칠 지켜본 뒤 대시보드에서 '페이퍼'로 바꾸고 10거래일 운영 (docs\OPERATIONS.md)"
 Write-Host "  PC 설정 권장: 절전 끄기, 업데이트 사용 시간 08:00~21:00, 유선 네트워크 (README 참고)"

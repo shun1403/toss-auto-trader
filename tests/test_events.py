@@ -97,3 +97,52 @@ def test_repo_events_file_is_valid():
 
     ev = load_events(Path(__file__).resolve().parents[1] / "config" / "events.toml")
     assert ev.updated is not None
+
+
+# ---------------------------------------------------------------- 만료 예고 (14일 전부터) · 저장소 일정 파일
+
+
+def test_events_file_status_levels(tmp_path):
+    from toss_trader.insights.events import events_file_status
+
+    p = write(tmp_path, "", updated="2026-12-27")  # 45일 → 2027-02-10까지 유효
+    ok = events_file_status(p, date(2027, 1, 26), max_age_days=45)  # 15일 전: 아직 조용
+    assert (ok.level, ok.days_left, ok.expires_on, ok.message) == ("ok", 15, date(2027, 2, 10), "")
+    soon = events_file_status(p, date(2027, 1, 27), max_age_days=45)  # 14일 전부터 경고
+    assert soon.level == "expiring" and soon.days_left == 14 and "14일 뒤(2027-02-10) 만료" in soon.message
+    last = events_file_status(p, date(2027, 2, 10), max_age_days=45)
+    assert last.level == "expiring" and last.days_left == 0 and "오늘" in last.message
+    assert check_events(load_events(p), date(2027, 2, 10)).blocked is False  # 마지막 날까지는 매수 판단 정상
+    gone = events_file_status(p, date(2027, 2, 11), max_age_days=45)
+    assert gone.level == "expired" and gone.days_left == -1 and "신규 매수가 막혀" in gone.message
+    assert check_events(load_events(p), date(2027, 2, 11)).blocked is None  # 같은 날부터 V2 실패 — 기준이 같다
+    missing = events_file_status(tmp_path / "none.toml", date(2027, 1, 1))
+    assert missing.level == "invalid" and "신규 매수가 막혀" in missing.message
+
+
+def test_repository_events_file_is_current_and_sourced():
+    """저장소의 일정 파일: 형식이 맞고, 갱신일이 최신이며, 넣은 일정마다 출처가 note에 있다."""
+    from pathlib import Path
+
+    from toss_trader.insights.events import events_file_status
+
+    path = Path(__file__).resolve().parents[1] / "config" / "events.toml"
+    cal = load_events(path)
+    assert cal.updated >= date(2026, 12, 27)
+    assert events_file_status(path, cal.updated).level == "ok"
+    assert cal.events, "일정이 비어 있다"
+    for e in cal.events:
+        assert "출처:" in e.note, e
+    by_type = {t: [e.date for e in cal.events if e.type == t] for t in ("FOMC_RESULT", "BOK_RATE", "US_CPI", "US_JOBS")}
+    assert date(2027, 1, 28) in by_type["FOMC_RESULT"]  # 미국 1/26~27 → 한국 시간 1/28 새벽
+    assert {date(2027, 1, 14), date(2027, 2, 25)} <= set(by_type["BOK_RATE"])
+    assert {date(2027, 1, 13), date(2027, 2, 11)} <= set(by_type["US_CPI"])
+    assert {date(2027, 1, 8), date(2027, 2, 5)} <= set(by_type["US_JOBS"])
+    # 매수 금지일: FOMC 결과 당일·전 거래일, 금통위 당일. 미국 CPI·고용은 기록만(지금까지와 같은 매수 규칙)
+    assert check_events(cal, date(2027, 1, 27)).blocked and check_events(cal, date(2027, 1, 28)).blocked
+    assert check_events(cal, date(2027, 1, 14)).blocked
+    # 2/25 금통위는 이 파일의 유효기간(갱신 뒤 45일 = 2/10) 밖이다. 그 전에 다시 갱신해야 하며, 일정 자체는 들어 있다
+    assert check_events(cal, date(2027, 2, 25)).blocked is None
+    assert check_events(cal, date(2027, 2, 25), max_age_days=90).blocked
+    assert not check_events(cal, date(2027, 1, 13)).blocked and not check_events(cal, date(2027, 1, 8)).blocked
+    assert check_events(cal, date(2026, 12, 28)).blocked is False  # 오늘 기준으로 더는 '노후'가 아니다

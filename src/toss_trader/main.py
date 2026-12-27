@@ -534,8 +534,10 @@ class TraderApp:
             need = cash0 + req.amount - reservation
             if broker_cash < need - self.reconciler._shortfall_tolerance(reservation):
                 raise fail(f"계좌 현금({broker_cash:,}원)이 편입 뒤 전략 현금({need:,}원)보다 적습니다.")
-            capital.apply_change(self.ledger, "in", req.amount,
-                                 "대시보드 운용 자금 늘리기" + (" (페이퍼 가상 입금)" if short > 0 else ""), **common)
+            with self.ledger.tx():  # 불변식이 깨지면 변경까지 되돌린다
+                capital.apply_change(self.ledger, "in", req.amount,
+                                     "대시보드 운용 자금 늘리기" + (" (페이퍼 가상 입금)" if short > 0 else ""), **common)
+                self.ledger.check_invariant()
         else:
             free = cash0 - reservation
             if req.amount > free:
@@ -548,9 +550,10 @@ class TraderApp:
             if known - req.amount < capital.MIN_REMAINING_EQUITY_KRW:
                 raise fail(f"운용 자금을 0원으로 만들 수는 없습니다. {capital.MIN_REMAINING_EQUITY_KRW:,}원 이상은 "
                            f"남겨 주세요(전부 멈추려면 긴급정지를 쓰세요).")
-            capital.apply_change(self.ledger, "out", req.amount, "대시보드 운용 자금 줄이기",
-                                 reserved_krw=reservation, **common)
-        self.ledger.check_invariant()
+            with self.ledger.tx():
+                capital.apply_change(self.ledger, "out", req.amount, "대시보드 운용 자금 줄이기",
+                                     reserved_krw=reservation, **common)
+                self.ledger.check_invariant()
         word = "늘렸습니다" if req.kind == "in" else "줄였습니다"
         return (f"운용 자금을 {req.amount:,}원 {word}: 운용 원금 {base0:,} → {self.ledger.capital_base():,}원, "
                 f"전략 현금 {cash0:,} → {self.ledger.strategy_cash():,}원, "

@@ -400,6 +400,7 @@ buy_budget    = min( strategy_cash − 미체결 매수 예약금(추정 수수�
 | 테이블 | 주요 컬럼 | 제약 |
 |---|---|---|
 | `capital_events` | type(`INITIAL`/`QUARANTINED_DEPOSIT`/`DIVIDEND`/`ADJUSTMENT`), amount_krw, note | `INITIAL` 1건 |
+| `capital_changes` | type(`CAPITAL_IN`/`CAPITAL_OUT`/`EXTERNAL_OUT`), amount_krw, note (2026-12 추가: 운용 자금 늘리기·줄이기, OPERATIONS 2-2절) | 추가만 |
 | `market_snapshots` | date, kospi, kospi_ma60, flow_5d, flow_p10, spy_ret, usdkrw, vol20, vol_p90, raw_json | `date` PK |
 | `news_items` | news_id, keyword, title, description, url, published_at, collected_at | `url` UNIQUE |
 | `news_assessments` | id, run_at, model, market_risk, drivers_json, input_ids_json, status | |
