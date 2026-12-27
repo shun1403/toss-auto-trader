@@ -14,7 +14,8 @@ from zoneinfo import ZoneInfo
 from toss_trader.config import Config
 from toss_trader.control import effective_mode
 from toss_trader.execution import OPEN_STATES, IntentState
-from toss_trader.insights.events import EventsFileError, check_events, load_events
+from toss_trader import capital
+from toss_trader.insights.events import EventsFileError, check_events, events_file_status, load_events
 from toss_trader.insights.reader import read_insight
 from toss_trader.kill_switch import KillSwitch
 from toss_trader.ledger import Ledger
@@ -40,17 +41,23 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
     # 자산·손익
     positions = ledger.positions()
     cash = ledger.strategy_cash()
+    initial = ledger.initial_capital()
+    principal = ledger.capital_base()  # 운용 원금 = 최초 배정금 + 편입 − 제외. 손익의 기준
+    # principal: 그날 기록할 때의 운용 원금(이전 버전이 쓴 행은 최초 배정금). 평가 자산이 배정금 변경으로 뛴 것과
+    # 수익으로 오른 것을 구분할 수 있게 함께 보낸다.
     series = [
-        {"date": d, "equity": e, "peak": p}
-        for d, e, p in ledger.conn.execute(
-            "SELECT date, equity, peak_equity FROM daily_risk ORDER BY date DESC LIMIT 120").fetchall()[::-1]
+        {"date": d, "equity": e, "peak": p, "principal": b, "pnl": e - b}
+        for d, e, p, b in ledger.conn.execute(
+            "SELECT date, equity, peak_equity, COALESCE(capital_base, ?) FROM daily_risk ORDER BY date DESC LIMIT 120",
+            (initial,)).fetchall()[::-1]
     ]
     last = series[-1] if series else None
     cost_basis = sum(p.cost_basis_krw for p in positions)
     # 가장 최근 평가값(트레이더가 시세로 갱신). 기록이 없으면 매입원가 기준으로 대신한다.
     equity = last["equity"] if last else cash + cost_basis
     equity_basis = last["date"] if last else "매입원가 기준"
-    peak = max([s["peak"] for s in series] + [ledger.initial_capital(), equity])
+    # 최고점은 트레이더(위험 게이트)와 같은 값: 가장 최근 기록. 배정금을 바꾸면 그 기록이 새 기준으로 옮겨진다.
+    peak = max(last["peak"] if last else principal, equity)
 
     # 주문
     cur = ledger.conn.execute(
@@ -103,14 +110,18 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
         })
 
     # 이벤트
+    max_age = config.strategy.veto.events_file_max_age_days
     try:
-        ev = check_events(load_events(config_dir / "events.toml"), today,
-                          max_age_days=config.strategy.veto.events_file_max_age_days)
+        ev = check_events(load_events(config_dir / "events.toml"), today, max_age_days=max_age)
         events = {"blocked": ev.blocked, "reasons": ev.reasons, "stale": ev.stale,
                   "next": [ev.next_event[0].isoformat(), ev.next_event[1]] if ev.next_event else None,
                   "updated": ev.updated.isoformat() if ev.updated else None}
     except EventsFileError as e:
         events = {"blocked": None, "reasons": [str(e)], "stale": True, "next": None, "updated": None}
+    # 일정 파일 만료 예고(14일 전부터)와 만료 사유. 만료되면 V2가 실패해 신규 매수가 막힌다.
+    fs = events_file_status(config_dir / "events.toml", today, max_age_days=max_age)
+    events["file"] = {"level": fs.level, "message": fs.message, "days_left": fs.days_left,
+                      "expires_on": fs.expires_on.isoformat() if fs.expires_on else None, "max_age_days": max_age}
 
     alerts = [
         {"id": i, "level": lv, "code": c, "message": redact_text(m), "created_at": t}
@@ -141,6 +152,23 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
     }
     hb = ledger.get_state("heartbeat")
     hb_age = (now - datetime.fromisoformat(hb)).total_seconds() if hb else None
+    mode = effective_mode(config, ledger).value
+    try:
+        cap_result = json.loads(ledger.get_state(capital.RESULT_KEY) or "null")
+    except ValueError:
+        cap_result = None
+    capital_view = {
+        "principal": principal, "initial": initial, "outside_cash": ledger.excluded_external_cash_krw(),
+        "strategy_cash": cash, "equity": equity,
+        "min": capital.MIN_CHANGE_KRW, "max": capital.MAX_CHANGE_KRW, "min_remaining": capital.MIN_REMAINING_EQUITY_KRW,
+        # 페이퍼·관찰 모드는 계좌가 가상이라 늘릴 때 모자란 만큼을 가상 입금으로 기록한다
+        "virtual": mode in ("paper", "observe"),
+        "pending": bool(ledger.get_state(capital.REQUEST_KEY)),
+        "trader_alive": hb_age is not None and hb_age <= 60,
+        "result": cap_result,
+        "history": [{"id": c.id, "type": c.type, "amount": c.amount_krw, "note": c.note, "created_at": c.created_at}
+                    for c in ledger.capital_changes(8)],
+    }
 
     return {
         "now": now.isoformat(),
@@ -148,7 +176,7 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
         "profiles": profiles,
         "buy_paused": ledger.get_state("buy_paused") == "1",
         "symbol": risk.whitelist[0],
-        "mode": effective_mode(config, ledger).value,
+        "mode": mode,
         "config_mode": config.app.mode.value,
         "live": {"live_trading": config.app.live_trading, "armed": paths.live_armed_file.exists()},
         "kill_active": ks.kill_active(),
@@ -156,7 +184,9 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
         "halt_reason": ledger.get_state("halt_reason") or "",
         "heartbeat": {"at": hb, "age_sec": None if hb_age is None else round(hb_age)},
         "money": {
-            "initial": ledger.initial_capital(), "strategy_cash": cash, "equity": equity, "equity_basis": equity_basis,
+            "initial": initial, "principal": principal, "pnl": equity - principal,
+            "outside_cash": capital_view["outside_cash"],
+            "strategy_cash": cash, "equity": equity, "equity_basis": equity_basis,
             "peak": peak,
             "drawdown": peak - equity, "drawdown_limit": risk.drawdown_limit_krw(peak),
             "realized_today": ledger.realized_pnl_net_on(today), "daily_loss_limit": risk.daily_loss_limit_krw(peak),
@@ -179,6 +209,7 @@ def snapshot(config: Config, ledger: Ledger, now: datetime, config_dir: Path = P
         "alerts": alerts,
         "reconciliation": recon,
         "quarantine": [{"id": i, "amount": a} for i, a in ledger.unclassified_quarantine()],
+        "capital": capital_view,
     }
 
 

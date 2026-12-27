@@ -55,6 +55,8 @@ def _parser() -> argparse.ArgumentParser:
     db = sub.add_parser("dashboard", help="브라우저 대시보드 (http://127.0.0.1:8765)")
     db.add_argument("--port", type=int, default=8765)
     db.add_argument("--no-browser", action="store_true")
+    db.add_argument("--ensure", action="store_true",
+                    help="대시보드 열기: 떠 있으면 브라우저만 열고, 꺼져 있으면 창 없이 띄운 뒤 연다(바로가기용)")
     pc = sub.add_parser("path-check", help="실거래 16-1: 체결되지 않을 가격 1주 매수 → 접수 확인 → 즉시 취소")
     pc.add_argument("--yes", action="store_true", help="확인 질문 생략")
     return p
@@ -87,7 +89,9 @@ def status_lines(config: Config, ledger) -> list[str]:
         f"LIVE_ARMED={config.app.paths.live_armed_file.exists()})",
         f"킬 스위치: {'활성' if ks.kill_active() else '해제'}  중지 상태: {ks.halt_state(today).value} "
         f"{ledger.get_state('halt_reason') or ''}".rstrip(),
-        f"전략 현금: {ledger.strategy_cash():,}원  (초기금 {ledger.initial_capital():,}원)",
+        f"전략 현금: {ledger.strategy_cash():,}원  (운용 원금 {ledger.capital_base():,}원 = 최초 배정금 "
+        f"{ledger.initial_capital():,}원 + 편입·제외 {ledger.capital_base() - ledger.initial_capital():+,}원, "
+        f"운용하지 않는 돈 {ledger.excluded_external_cash_krw():,}원)",
     ]
     positions = ledger.positions()
     for p in positions:
@@ -328,6 +332,19 @@ async def path_check(config: Config, *, now=None, confirm=None, config_dir: Path
         return 0 if ok else 1
 
 
+def _say(message: str, *, error: bool = False) -> None:
+    """콘솔이 있으면 출력하고, 창 없는 실행(pythonw 바로가기)에서 오류면 Windows 메시지 상자로 알린다."""
+    if sys.stdout is not None and not error:
+        print(message)
+        return
+    if sys.stderr is not None:
+        print(message, file=sys.stderr)
+    elif error and os.name == "nt":  # pragma: no cover - Windows 전용
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, message, "자동매매 대시보드", 0x10)
+
+
 def main(argv: list[str] | None = None) -> int:
     from toss_trader.logsetup import configure_logging
 
@@ -357,8 +374,12 @@ def main(argv: list[str] | None = None) -> int:
             case "check":
                 return asyncio.run(_cmd_check(config, args.symbols))
             case "dashboard":
-                from toss_trader.dashboard.server import serve
+                from toss_trader.dashboard.server import ensure_running, serve
 
+                if args.ensure:
+                    code, message = ensure_running(args.port, Path(args.config_dir), open_browser=not args.no_browser)
+                    _say(message, error=code != 0)
+                    return code
                 return serve(config, port=args.port, config_dir=Path(args.config_dir), open_browser=not args.no_browser)
             case "path-check":
                 return asyncio.run(path_check(config, confirm=(lambda _t: True) if args.yes else None,

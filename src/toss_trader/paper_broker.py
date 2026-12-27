@@ -201,6 +201,12 @@ class PaperBroker:
     def _next_id(self) -> str:
         return f"{self.id_prefix}-{next(self._ids):06d}"
 
+    def deposit(self, amount: int) -> None:
+        """가상 계좌에 현금을 넣는다(페이퍼·관찰 모드에서 운용 자금을 늘릴 때의 가상 입금)."""
+        if amount <= 0:
+            raise ValueError("입금액은 양수여야 함")
+        self.cash += amount
+
     def restore(self, cash: int, holdings: dict[str, int]) -> None:
         """재시작 시 원장 기준으로 가상 잔고를 되살린다(페이퍼 주문은 메모리에만 있어 사라진다)."""
         self.cash = cash

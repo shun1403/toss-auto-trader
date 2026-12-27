@@ -5,14 +5,23 @@
 - 127.0.0.1에만 바인딩한다(같은 PC에서만 접속). 외출 중에는 텔레그램을 쓴다.
 - 조작(긴급정지·재개·모드·승인·거절·입금 분류)은 POST + 서버 시작 시 만든 토큰 + Host 검사가 모두 맞아야 한다.
 - 승인은 DB에 기록만 한다. 트레이더가 위험 게이트를 다시 돌린 뒤 제출한다(CLI·텔레그램과 동일).
+- 운용 자금 늘리기·줄이기도 요청만 남긴다. 트레이더가 대사를 다시 한 뒤 원장에 적는다(대시보드는 원장을 고치지 않는다).
+- 같은 포트로 두 번 뜨지 않는다: 시작 전에 포트 응답(`/api/ping`)을 보고, 이미 떠 있으면 새로 띄우지 않는다.
+  `ensure_running`은 떠 있으면 브라우저만 열고, 꺼져 있으면 창 없이 띄운 뒤 브라우저를 연다(바탕화면 바로가기·dashboard.bat).
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import secrets
+import subprocess
+import sys
 import threading
+import time as _time
+import urllib.error
+import urllib.request
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +38,9 @@ from toss_trader.logsetup import get_logger
 log = get_logger(__name__)
 KST = ZoneInfo("Asia/Seoul")
 MAX_BODY = 4096
+APP_ID = "toss-trader-dashboard"
+HOST = "127.0.0.1"  # 이 PC에서만 접속. 다른 주소에 묶지 않는다
+TRADER_ALIVE_SEC = 60  # 하트비트가 이보다 오래되면 트레이더가 요청을 처리하지 못한다고 본다
 
 
 class DashboardActions:
@@ -113,6 +125,8 @@ class DashboardActions:
                     return False, str(e)
                 return True, (f"승인했습니다({iid[:8]}). 트레이더가 위험 게이트를 다시 확인한 뒤 제출합니다."
                               if action == "approve" else f"거절했습니다({iid[:8]}).")
+            if action == "capital":
+                return self.request_capital(body)[:2]
             if action == "classify":
                 try:
                     ledger.classify(int(body.get("id")), body.get("kind"))  # type: ignore[arg-type]
@@ -124,12 +138,36 @@ class DashboardActions:
             ledger.close()
 
 
+    def request_capital(self, body: dict[str, Any]) -> tuple[bool, str, str | None]:
+        """운용 자금 늘리기·줄이기 요청을 남긴다. (성공 여부, 안내문, 요청 번호). 원장은 트레이더가 고친다."""
+        from toss_trader import capital
+
+        try:
+            kind, amount = capital.validate_amount(body.get("kind"), body.get("amount"))
+        except capital.CapitalRequestError as e:
+            return False, str(e), None
+        ledger = self._ledger()
+        try:
+            hb = ledger.get_state("heartbeat")
+            if not hb or (self.now() - datetime.fromisoformat(hb)).total_seconds() > TRADER_ALIVE_SEC:
+                return False, ("트레이더가 실행 중일 때만 운용 자금을 바꿀 수 있습니다(대사를 다시 한 뒤 적용합니다). "
+                               "트레이더를 켠 뒤 다시 요청하세요."), None
+            if ledger.get_state(capital.REQUEST_KEY):
+                return False, "앞선 변경 요청을 처리하는 중입니다. 잠시 뒤 다시 요청하세요.", None
+            req = capital.CapitalRequest(secrets.token_hex(4), kind, amount, self.now())
+            ledger.set_state(capital.REQUEST_KEY, req.to_json())
+            ledger.log_event("INFO", "CAPITAL_REQUESTED", f"{kind} {amount} id={req.id}")
+            return True, "요청했습니다. 트레이더가 계좌를 확인한 뒤 몇 초 안에 결과를 알려 줍니다.", req.id
+        finally:
+            ledger.close()
+
+
 def make_handler(config: Config, token: str, port: int, config_dir: Path, actions: DashboardActions):
     html_template = resources.files("toss_trader.dashboard").joinpath("static/index.html").read_text(encoding="utf-8")
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "toss-trader-dashboard"
+        server_version = APP_ID
 
         def log_message(self, fmt: str, *args: Any) -> None:  # 접근 로그는 남기지 않는다
             return
@@ -163,6 +201,8 @@ def make_handler(config: Config, token: str, port: int, config_dir: Path, action
             if self.path in ("/", "/index.html"):
                 return self._send(HTTPStatus.OK, html_template.replace("__CSRF_TOKEN__", token).encode(),
                                   "text/html; charset=utf-8")
+            if self.path == "/api/ping":  # 이미 떠 있는지 확인하는 용도(DB를 열지 않는다)
+                return self._json(HTTPStatus.OK, {"ok": True, "app": APP_ID})
             if self.path == "/api/snapshot":
                 ledger = Ledger.open(config.app.paths.db_path)
                 try:
@@ -184,11 +224,22 @@ def make_handler(config: Config, token: str, port: int, config_dir: Path, action
                 body = json.loads(self.rfile.read(length) or b"{}")
             except ValueError:
                 return self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "잘못된 요청"})
-            ok, message = actions.run(self.path.rsplit("/", 1)[-1], body if isinstance(body, dict) else {})
+            action = self.path.rsplit("/", 1)[-1]
+            body = body if isinstance(body, dict) else {}
+            out: dict[str, Any] = {}
+            if action == "capital":  # 화면이 결과를 요청 번호로 찾을 수 있게 번호를 함께 돌려준다
+                ok, message, out["request_id"] = actions.request_capital(body)
+            else:
+                ok, message = actions.run(action, body)
             log.info("dashboard_action", action=self.path, ok=ok)
-            return self._json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, {"ok": ok, "message": message})
+            return self._json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, {"ok": ok, "message": message, **out})
 
     return Handler
+
+
+class _Server(ThreadingHTTPServer):
+    # Windows에서는 SO_REUSEADDR이 있으면 같은 포트에 두 서버가 묶일 수 있다. 끄면 두 번째가 실패한다(다른 OS는 그대로).
+    allow_reuse_address = os.name != "nt"
 
 
 def build_server(config: Config, *, port: int = 8765, config_dir: Path = Path("config"), now=None,
@@ -196,8 +247,64 @@ def build_server(config: Config, *, port: int = 8765, config_dir: Path = Path("c
     token = secrets.token_urlsafe(32)
     actions = DashboardActions(config, lambda: Ledger.open(config.app.paths.db_path),
                                now=now or (lambda: datetime.now(KST)), cancel_live=cancel_live)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(config, token, port, config_dir, actions))
+    server = _Server((HOST, port), make_handler(config, token, port, config_dir, actions))
     return server, token
+
+
+def probe(port: int = 8765, timeout: float = 1.5) -> str:
+    """포트 응답으로 대시보드가 떠 있는지 본다: "ours"(우리 대시보드) | "other"(다른 프로그램) | "none"(응답 없음)."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 프록시 설정을 타지 않고 직접
+        with opener.open(f"http://{HOST}:{port}/api/ping", timeout=timeout) as r:
+            return "ours" if json.loads(r.read(200)).get("app") == APP_ID else "other"
+    except urllib.error.HTTPError:
+        return "other"  # 무언가 응답은 했다
+    except (urllib.error.URLError, OSError):
+        return "none"
+    except ValueError:
+        return "other"
+
+
+def _spawn_background(port: int, config_dir: Path) -> None:
+    """대시보드 서버를 창 없이, 이 프로세스(바로가기·배치 창)가 끝나도 계속 도는 별도 프로세스로 띄운다."""
+    exe = Path(sys.executable)
+    if os.name == "nt" and exe.name.lower() == "python.exe" and exe.with_name("pythonw.exe").exists():
+        exe = exe.with_name("pythonw.exe")  # 콘솔 창 없는 실행 파일
+    cmd = [str(exe), "-m", "toss_trader.control", "--config-dir", str(config_dir), "dashboard",
+           "--port", str(port), "--no-browser"]
+    kwargs: dict[str, Any] = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  close_fds=True)
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED | NEW_PROCESS_GROUP | NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)  # noqa: S603 - 고정된 자기 자신 실행
+
+
+def ensure_running(port: int = 8765, config_dir: Path = Path("config"), *, open_browser: bool = True,
+                   wait_sec: float = 20.0, spawn=_spawn_background, opener=None, sleep=_time.sleep) -> tuple[int, str]:
+    """한 번의 동작으로 대시보드 열기. 떠 있으면 브라우저만 열고, 꺼져 있으면 창 없이 띄운 뒤 연다."""
+    import webbrowser
+
+    opener = opener or webbrowser.open
+    url = f"http://{HOST}:{port}"
+    state = probe(port)
+    if state == "other":
+        return 1, f"{port}번 포트를 다른 프로그램이 쓰고 있어 대시보드를 열 수 없습니다. 그 프로그램을 끄고 다시 실행하세요."
+    started = False
+    if state == "none":
+        spawn(port, config_dir)
+        started = True
+        waited = 0.0
+        while probe(port) != "ours":
+            if waited >= wait_sec:
+                return 1, (f"대시보드 서버가 {wait_sec:.0f}초 안에 뜨지 않았습니다. "
+                           f"logs 폴더와 'toss-trader dashboard' 실행 결과를 확인하세요.")
+            sleep(0.5)
+            waited += 0.5
+    if open_browser:
+        opener(url)
+    return 0, f"대시보드: {url} ({'새로 켰습니다' if started else '이미 켜져 있습니다'})"
 
 
 def serve(config: Config, *, port: int = 8765, config_dir: Path = Path("config"), open_browser: bool = True) -> int:
@@ -215,8 +322,21 @@ def serve(config: Config, *, port: int = 8765, config_dir: Path = Path("config")
         finally:
             ledger.close()
 
-    server, _ = build_server(config, port=port, config_dir=config_dir, cancel_live=cancel_live)
-    url = f"http://127.0.0.1:{port}"
+    url = f"http://{HOST}:{port}"
+    state = probe(port)
+    if state == "ours":  # 같은 포트로 두 번 뜨지 않는다(예약 작업이 1분마다 다시 깨워도 여기서 끝난다)
+        print(f"대시보드가 이미 켜져 있습니다: {url}")
+        if open_browser:
+            webbrowser.open(url)
+        return 0
+    if state == "other":
+        print(f"{port}번 포트를 다른 프로그램이 쓰고 있습니다.", file=sys.stderr)
+        return 1
+    try:
+        server, _ = build_server(config, port=port, config_dir=config_dir, cancel_live=cancel_live)
+    except OSError as e:  # 확인과 묶기 사이에 다른 프로세스가 먼저 떴다
+        print(f"대시보드를 시작하지 못했습니다(포트 {port}): {e}", file=sys.stderr)
+        return 0 if probe(port) == "ours" else 1
     print(f"대시보드: {url}  (종료: Ctrl+C)")
     if open_browser:
         webbrowser.open(url)
