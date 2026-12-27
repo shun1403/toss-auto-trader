@@ -94,4 +94,4 @@ Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" 
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Seconds 1
 Start-ScheduledTask -TaskPath "\toss-trader\" -TaskName "dashboard" -ErrorAction SilentlyContinue
-Write-Host "업데이트 완료. 대시보드: http://127.0.0.1:8765" -ForegroundColor Green
+Write-Host "업데이트 완료. 대시보드: http://127.0.0.1:8765 (바탕화면 '자동매매 대시보드' 바로가기로 엽니다. 꺼져도 1분 안에 다시 켜집니다)" -ForegroundColor Green

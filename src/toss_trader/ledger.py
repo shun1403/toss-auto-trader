@@ -6,7 +6,14 @@
   같은 누적값이 다시 오면 UNIQUE 제약으로 무시된다.
 - 체결 반영과 포지션 갱신은 한 트랜잭션이다. 도중에 프로세스가 죽어도 둘 다 반영되지 않는다.
 
-불변식: 현금 + 보유원가 = 초기금 + 실현손익 − 비용(수수료·세금) + 분류된 입금
+불변식: 현금 + 보유원가 = 운용 원금 + 실현손익 − 비용(수수료·세금) + 분류된 입금
+        운용 원금 = 최초 배정금(INITIAL) + Σ편입(CAPITAL_IN) − Σ제외(CAPITAL_OUT)
+
+배정금 변경(`capital_changes`, 추가만 함)
+- CAPITAL_IN: 계좌에 있지만 운용하지 않던 돈을 운용 자금으로 편입. 운용하지 않는 돈 잔액을 넘을 수 없다.
+- CAPITAL_OUT: 운용 자금의 현금 일부를 운용하지 않는 돈으로 돌린다. 전략 현금을 넘을 수 없다(주식을 팔지 않는다).
+- EXTERNAL_OUT: 운용하지 않는 돈이 계좌 밖으로 빠져나감. 대사가 기록한다. 운용 자금과는 무관하다.
+편입·제외는 손익이 아니다. 손익·낙폭은 운용 원금 기준으로 계산한다.
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ APPEND_ONLY_TABLES = (
     "news_assessments",
     "forecasts",
 )
+CAPITAL_CHANGE_TYPES = ("CAPITAL_IN", "CAPITAL_OUT", "EXTERNAL_OUT")
 
 _MIGRATION_1 = f"""
 CREATE TABLE capital_events (
@@ -180,7 +188,24 @@ CREATE TABLE control_state (
 );
 """
 
-MIGRATIONS: list[str] = [_MIGRATION_1, _MIGRATION_2]
+# 배정금 변경. 기존 표는 건드리지 않고 표 하나와 열 하나만 더한다(예전 원장 파일이 그대로 열린다).
+# daily_risk.capital_base: 그 행을 기록할 때의 운용 원금. NULL(이전 버전이 쓴 행)은 최초 배정금으로 읽는다.
+_MIGRATION_3 = f"""
+CREATE TABLE capital_changes (
+    id INTEGER PRIMARY KEY,
+    type TEXT NOT NULL CHECK (type IN ('CAPITAL_IN','CAPITAL_OUT','EXTERNAL_OUT')),
+    amount_krw INTEGER NOT NULL CHECK (amount_krw > 0),
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT {KST_NOW_SQL}
+);
+CREATE TRIGGER capital_changes_no_update BEFORE UPDATE ON capital_changes
+BEGIN SELECT RAISE(ABORT, 'capital_changes is append-only'); END;
+CREATE TRIGGER capital_changes_no_delete BEFORE DELETE ON capital_changes
+BEGIN SELECT RAISE(ABORT, 'capital_changes is append-only'); END;
+ALTER TABLE daily_risk ADD COLUMN capital_base INTEGER;
+"""
+
+MIGRATIONS: list[str] = [_MIGRATION_1, _MIGRATION_2, _MIGRATION_3]
 
 Side = Literal["BUY", "SELL"]
 
@@ -195,6 +220,15 @@ class Position:
     qty: int
     cost_basis_krw: int
     realized_pnl_krw: int
+
+
+@dataclass(frozen=True)
+class CapitalChange:
+    id: int
+    type: str
+    amount_krw: int
+    note: str
+    created_at: str
 
 
 @dataclass(frozen=True)
@@ -266,6 +300,8 @@ class Ledger:
             except BaseException:
                 if self.conn.in_transaction:
                     self.conn.execute("ROLLBACK")
+                if self.schema_version() >= version:  # 동시에 뜬 다른 프로세스(트레이더·대시보드)가 먼저 끝냈다
+                    continue
                 raise
             log.info("ledger_migrated", version=version)
 
@@ -306,6 +342,10 @@ class Ledger:
                 raise LedgerError(f"격리 입금 이벤트가 아님: {event_id}")
             if c.execute("SELECT 1 FROM capital_classifications WHERE event_id=?", (event_id,)).fetchone():
                 raise LedgerError(f"이미 분류됨: {event_id}")
+            if classification == "dividend" and row[1] > self.excluded_external_cash_krw():
+                raise LedgerError(
+                    f"이 입금({row[1]:,}원)의 일부가 이미 운용 자금으로 편입됐거나 계좌에서 빠져나갔다. "
+                    f"'제외'로 정리하세요")
             c.execute("INSERT INTO capital_classifications(event_id, classification) VALUES (?, ?)",
                       (event_id, classification))
             if classification == "dividend":
@@ -326,19 +366,97 @@ class Ledger:
         ]
 
     def excluded_external_cash_krw(self) -> int:
-        """브로커 현금에는 있지만 전략 현금이 아닌 금액(미분류·무시된 격리 입금)."""
+        """운용하지 않는 돈: 브로커 현금에는 있지만 전략 현금이 아닌 금액.
+
+        미분류·제외된 격리 입금 + 운용 자금에서 뺀 돈 − 운용 자금으로 편입한 돈 − 계좌에서 빠져나간 돈.
+        """
         row = self.conn.execute(
             "SELECT COALESCE(SUM(e.amount_krw), 0) FROM capital_events e "
             "LEFT JOIN capital_classifications c ON c.event_id = e.id "
             "WHERE e.type='QUARANTINED_DEPOSIT' AND (c.classification IS NULL OR c.classification='ignore')"
         ).fetchone()
-        return int(row[0])
+        moved_in, moved_out, left_account = self._capital_change_sums()
+        return int(row[0]) + moved_out - moved_in - left_account
 
     def _classified_capital_krw(self) -> int:
         row = self.conn.execute(
             "SELECT COALESCE(SUM(amount_krw), 0) FROM capital_events WHERE type IN ('DIVIDEND','ADJUSTMENT')"
         ).fetchone()
         return int(row[0])
+
+    # ------------------------------------------------------------ 배정금 변경
+
+    def _capital_change_sums(self) -> tuple[int, int, int]:
+        sums = dict(self.conn.execute("SELECT type, COALESCE(SUM(amount_krw), 0) FROM capital_changes GROUP BY type"))
+        return tuple(int(sums.get(t, 0)) for t in CAPITAL_CHANGE_TYPES)  # type: ignore[return-value]
+
+    def capital_base(self) -> int:
+        """운용 원금 = 최초 배정금 + 편입 − 제외. 손익·낙폭의 기준이다."""
+        moved_in, moved_out, _ = self._capital_change_sums()
+        return self.initial_capital() + moved_in - moved_out
+
+    def _insert_capital_change(self, c: sqlite3.Connection, kind: str, amount_krw: int, note: str,
+                               at: str | None) -> int:
+        if isinstance(amount_krw, bool) or not isinstance(amount_krw, int) or amount_krw <= 0:
+            raise LedgerError(f"금액은 양의 정수(원)여야 함: {amount_krw!r}")
+        if not note or not note.strip():
+            raise LedgerError("배정금 변경에는 사유가 필요함")
+        if at is None:
+            cur = c.execute("INSERT INTO capital_changes(type, amount_krw, note) VALUES (?,?,?)",
+                            (kind, amount_krw, note.strip()))
+        else:
+            cur = c.execute("INSERT INTO capital_changes(type, amount_krw, note, created_at) VALUES (?,?,?,?)",
+                            (kind, amount_krw, note.strip(), at))
+        return int(cur.lastrowid)
+
+    def add_capital(self, amount_krw: int, note: str, at: str | None = None) -> int:
+        """운용하지 않는 돈을 운용 자금으로 편입한다. 그 잔액이 모자라면 거부한다(숫자만 올릴 수 없다)."""
+        with self.tx() as c:
+            available = self.excluded_external_cash_krw()
+            if not isinstance(amount_krw, int) or amount_krw > available:
+                raise LedgerError(f"운용하지 않는 돈이 {available:,}원뿐이라 {amount_krw!r}원을 편입할 수 없다")
+            cid = self._insert_capital_change(c, "CAPITAL_IN", amount_krw, note, at)
+            self._settle_quarantine_if_empty(c)
+            self.log_event("INFO", "CAPITAL_IN", f"id={cid} amount={amount_krw} note={note}")
+            return cid
+
+    def remove_capital(self, amount_krw: int, note: str, *, reserved_krw: int = 0, at: str | None = None) -> int:
+        """운용 자금의 현금을 운용하지 않는 돈으로 돌린다. 현금(미체결 매수 예약 제외)이 모자라면 거부한다."""
+        with self.tx() as c:
+            free = self.strategy_cash() - reserved_krw
+            if not isinstance(amount_krw, int) or amount_krw > free:
+                raise LedgerError(f"뺄 수 있는 전략 현금이 {max(free, 0):,}원뿐이라 {amount_krw!r}원을 뺄 수 없다")
+            cid = self._insert_capital_change(c, "CAPITAL_OUT", amount_krw, note, at)
+            self.log_event("INFO", "CAPITAL_OUT", f"id={cid} amount={amount_krw} note={note}")
+            return cid
+
+    def record_external_out(self, amount_krw: int, note: str, at: str | None = None) -> int:
+        """운용하지 않는 돈이 계좌에서 빠져나간 것을 기록한다. 그 잔액을 넘으면 거부한다(운용 자금은 건드리지 않는다)."""
+        with self.tx() as c:
+            available = self.excluded_external_cash_krw()
+            if not isinstance(amount_krw, int) or amount_krw > available:
+                raise LedgerError(f"운용하지 않는 돈이 {available:,}원뿐이라 {amount_krw!r}원이 계좌 밖으로 나간 것으로 볼 수 없다")
+            cid = self._insert_capital_change(c, "EXTERNAL_OUT", amount_krw, note, at)
+            self._settle_quarantine_if_empty(c)
+            self.log_event("WARN", "EXTERNAL_OUT", f"id={cid} amount={amount_krw} note={note}")
+            return cid
+
+    def _settle_quarantine_if_empty(self, c: sqlite3.Connection) -> None:
+        """운용하지 않는 돈이 0원이 되면 아직 분류하지 않은 격리 입금은 물을 것이 없으므로 '제외'로 정리한다."""
+        if self.excluded_external_cash_krw() != 0:
+            return
+        for event_id, _ in self.unclassified_quarantine():
+            c.execute("INSERT INTO capital_classifications(event_id, classification) VALUES (?, 'ignore')", (event_id,))
+            self.log_event("INFO", "DEPOSIT_SETTLED", f"id={event_id} 편입되거나 계좌 밖으로 나가 잔액이 없어 자동 정리")
+
+    def capital_changes(self, limit: int = 20) -> list[CapitalChange]:
+        return [CapitalChange(*r) for r in self.conn.execute(
+            "SELECT id, type, amount_krw, note, created_at FROM capital_changes ORDER BY id DESC LIMIT ?", (limit,))]
+
+    def recorded_peak_equity(self) -> int | None:
+        """가장 최근에 기록한 최고 평가자산. 배정금을 바꾸면 그때 같은 폭(또는 같은 비율)으로 옮겨 적는다."""
+        row = self.conn.execute("SELECT peak_equity FROM daily_risk ORDER BY date DESC LIMIT 1").fetchone()
+        return None if row is None else int(row[0])
 
     # ------------------------------------------------------------ 체결
 
@@ -433,9 +551,9 @@ class Ledger:
         return fee + tax
 
     def strategy_cash(self) -> int:
-        """100,000 + Σ매도 − Σ매수 − Σ수수료 − Σ세금 + Σ분배금(사용자 분류)."""
+        """운용 원금 + Σ매도 − Σ매수 − Σ수수료 − Σ세금 + Σ분배금(사용자 분류)."""
         sells, buys, fee, tax = self._fill_sums()
-        return self.initial_capital() + sells - buys - fee - tax + self._classified_capital_krw()
+        return self.capital_base() + sells - buys - fee - tax + self._classified_capital_krw()
 
     def realized_pnl_net_on(self, day: date) -> int:
         """해당 일자(KST) 확정손익: 실현손익 − 그날의 수수료·세금."""
@@ -480,7 +598,9 @@ class Ledger:
         cash = self.strategy_cash()
         cost_basis = sum(v[1] for v in stored.values())
         realized = sum(v[2] for v in stored.values())
-        rhs = self.initial_capital() + realized - self.total_costs_krw() + self._classified_capital_krw()
+        rhs = self.capital_base() + realized - self.total_costs_krw() + self._classified_capital_krw()
+        if self.excluded_external_cash_krw() < 0:
+            raise LedgerError(f"운용하지 않는 돈이 음수: {self.excluded_external_cash_krw()}")
         if cash + cost_basis != rhs:
             raise LedgerError(f"원장 불변식 위반: 현금 {cash} + 보유원가 {cost_basis} ≠ {rhs}")
 

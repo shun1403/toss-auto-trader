@@ -6,7 +6,9 @@
   1. trader에 '일괄 작업으로 로그온' 권한 부여, 디렉터리·비밀 파일 권한(icacls: 상속 해제, trader·관리자만 읽기)
   2. NSSM으로 트레이더 서비스 등록(부팅 시 자동 시작, 비정상 종료 시 재시작)
   3. 작업 스케줄러 등록: news_job(08:30, 장중 09:00부터 30분마다), market_job(장중 09:00부터 30분마다), forecast_job(14:40),
-     healthcheck·ip_watch(5분), backup·daily_report(16:00), notify_agent·dashboard(로그온 시), (선택) telegram_bot
+     healthcheck·ip_watch(5분), backup·daily_report(16:00), notify_agent(로그온 시),
+     dashboard(로그온 시 + 1분마다 확인해 꺼져 있으면 다시 켬), (선택) telegram_bot
+     바탕화면 '자동매매 대시보드' 바로가기(꺼져 있으면 켠 뒤 브라우저를 연다)
   4. 시간 동기화 설정(NTP 1시간마다, 바로 한 번 동기화)
   5. 전원·업데이트 설정 점검 출력
 
@@ -195,10 +197,38 @@ if (-not $SkipTasks) {
     Register-TraderTask "backup" "scripts\backup.py" (Weekly "16:00")
     Register-TraderTask "daily_report" "scripts\daily_report.py" (Weekly "16:01")
     Register-TraderTask "notify_agent" "-m toss_trader.notify_agent" (New-ScheduledTaskTrigger -AtLogOn) -Exe $Pythonw -Interactive
-    Register-TraderTask "dashboard" "-m toss_trader.control dashboard --no-browser" (New-ScheduledTaskTrigger -AtLogOn) -Exe $Pythonw -Interactive
+    # 대시보드: 로그온 때 켜고, 1분마다 다시 깨운다. 이 작업으로 이미 돌고 있으면 새 실행은 무시되고(IgnoreNew),
+    # 바로가기로 켜져 있으면 포트 응답을 보고 바로 끝난다(같은 포트로 두 번 뜨지 않음). 꺼졌거나 죽었으면 1분 안에 다시 뜬다.
+    # 서비스로 돌리지 않는 이유: 대시보드는 비밀 파일을 읽지 못하는 로그온 사용자 권한으로 돌아야 하기 때문이다.
+    $dashTriggers = @(
+        (New-ScheduledTaskTrigger -AtLogOn),
+        (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 1))
+    )
+    Register-TraderTask "dashboard" "-m toss_trader.control dashboard --no-browser" $dashTriggers -Exe $Pythonw -Interactive
     if ($WithTelegram) {
         Register-TraderTask "telegram_bot" "-m toss_trader.telegram_bot" (New-ScheduledTaskTrigger -AtStartup) -LongRunning
     }
+}
+
+# ------------------------------------------------------------------ 4-2. 바탕화면 바로가기
+# '자동매매 대시보드': 서버가 떠 있으면 브라우저만 열고, 꺼져 있으면 창 없이 띄운 뒤 연다(dashboard.bat과 같은 동작).
+# 이전 버전의 .url 바로가기는 주소만 열어서 서버가 꺼져 있으면 오류 화면이 나왔다 → 지우고 새로 만든다.
+Write-Step "4-2. 바탕화면 바로가기 (자동매매 대시보드)"
+try {
+    $desktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $desktop "자동매매 대시보드.url")
+    # WScript.Shell은 한글 파일 이름을 깨뜨릴 수 있어 영문 이름으로 만든 뒤 이름을 바꾼다
+    $tmpLnk = Join-Path $desktop "toss-trader-dashboard.lnk"
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($tmpLnk)
+    $shortcut.TargetPath = $Pythonw
+    $shortcut.Arguments = "-m toss_trader.control dashboard --ensure"
+    $shortcut.WorkingDirectory = $InstallDir
+    $shortcut.Description = "toss-auto-trader dashboard"
+    $shortcut.Save()
+    Move-Item -Force $tmpLnk (Join-Path $desktop "자동매매 대시보드.lnk")
+    Write-Host "  바탕화면에 '자동매매 대시보드' 바로가기를 만들었습니다"
+} catch {
+    Write-Host "  ! 바로가기를 만들지 못했습니다 ($($_.Exception.Message)). $InstallDir\dashboard.bat을 대신 쓰세요" -ForegroundColor Yellow
 }
 
 # ------------------------------------------------------------------ 5. 시간 동기화

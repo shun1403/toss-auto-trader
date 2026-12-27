@@ -6,6 +6,7 @@
 - 월물 옵션 만기일(매월 둘째 목요일)은 코드로 계산해 기록하지만 막지는 않는다.
 - 만기일이 휴장일이면 직전 거래일로 당긴다(휴장일은 장 운영 API 값으로 보정).
 - `updated`가 45일 넘게 지났으면 V2를 "실패"로 본다(`blocked=None`).
+- `events_file_status`: 만료 14일 전부터 미리 알릴 수 있게 남은 날을 계산한다(대시보드 경고·트레이더 알림).
 """
 
 from __future__ import annotations
@@ -44,6 +45,39 @@ class EventCheck:
     next_event: tuple[date, str] | None = None
     stale: bool = False
     updated: date | None = None
+
+
+EXPIRY_WARN_DAYS = 14
+
+
+@dataclass(frozen=True)
+class EventsFileStatus:
+    level: str  # ok | expiring(곧 만료) | expired(만료 → 신규 매수 막힘) | invalid(읽을 수 없음 → 신규 매수 막힘)
+    message: str
+    updated: date | None = None
+    expires_on: date | None = None  # 이 날까지 유효하다. 다음 날부터 V2 실패
+    days_left: int | None = None
+
+
+def events_file_status(path: Path, today: date, *, max_age_days: int = 45,
+                       warn_days: int = EXPIRY_WARN_DAYS) -> EventsFileStatus:
+    """이벤트 일정 파일이 유효한지, 며칠 남았는지. `check_events`의 노후 판정과 같은 기준이다."""
+    try:
+        cal = load_events(path)
+    except EventsFileError as e:
+        return EventsFileStatus("invalid", f"이벤트 일정 파일을 읽을 수 없어 신규 매수가 막혀 있습니다: {e}")
+    expires_on = cal.updated + timedelta(days=max_age_days)
+    left = (expires_on - today).days
+    if left < 0:
+        return EventsFileStatus(
+            "expired", f"이벤트 일정 파일이 오래돼 신규 매수가 막혀 있습니다 (마지막 갱신 {cal.updated}, "
+                       f"{expires_on}까지 유효했음). config\\events.toml을 갱신하세요.", cal.updated, expires_on, left)
+    if left <= warn_days:
+        when = "오늘" if left == 0 else f"{left}일 뒤"
+        return EventsFileStatus(
+            "expiring", f"이벤트 일정 파일이 {when}({expires_on}) 만료됩니다. 그 뒤에는 신규 매수가 막힙니다. "
+                        f"config\\events.toml을 갱신하세요 (마지막 갱신 {cal.updated}).", cal.updated, expires_on, left)
+    return EventsFileStatus("ok", "", cal.updated, expires_on, left)
 
 
 def load_events(path: Path) -> EventCalendar:
